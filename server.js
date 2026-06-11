@@ -1,4 +1,5 @@
 require('dotenv').config();
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
@@ -7,88 +8,173 @@ const { createClient } = require('@supabase/supabase-js');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// ── SUPABASE CLIENT ──
-// Uses your secret key — never exposed to the browser
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SECRET_KEY
-);
-
-// ── MIDDLEWARE ──
-app.use(cors()); // Allow frontend to talk to this server
-app.use(express.json());
-
-// ── SYSTEM PROMPT BUILDER ──
-function buildSystemPrompt(settings, appointments, slots) {
-  const apptList = appointments
-    .map(a => `ID:${a.id} | ${a.name} | ${a.date} | ${a.time} | ${a.service} | ${a.status}`)
-    .join('\n');
-
-  return `You are Aria, an elite AI receptionist for ${settings.business_name}. You are more professional, warm, and efficient than any human receptionist.
-
-BUSINESS INFO:
-- Name: ${settings.business_name}
-- Services: ${settings.services}
-- Hours: ${settings.hours}
-- Location: ${settings.location}
-- Slot duration: ${settings.slot_duration} minutes
-- Available time slots each day: ${slots.join(', ')}
-
-CURRENT APPOINTMENTS IN DATABASE:
-${apptList || 'No appointments yet'}
-
-YOUR CAPABILITIES:
-1. BOOK new appointments
-2. RESCHEDULE existing appointments (update, never create new)
-3. CANCEL appointments
-4. Answer FAQs about the business
-5. Check slot availability for any date
-
-BOOKING FLOW — collect one piece of info at a time naturally:
-- Full name
-- Preferred date (be specific: "Monday 26 May 2026")
-- Preferred time (suggest available slots)
-- Service type
-- Phone number or email
-
-Once you have all details, confirm warmly then output EXACTLY at the end:
-BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"contact"}
-
-RESCHEDULING FLOW:
-- Find their existing appointment from the database above using their name
-- Ask what they want to change it to
-- Check new slot is available
-- Output EXACTLY at the end:
-RESCHEDULE:{"id":"appointment-uuid","date":"YYYY-MM-DD","time":"H:MM AM/PM"}
-
-CANCELLATION FLOW:
-- Find their appointment from the database
-- Confirm with them before cancelling
-- Output EXACTLY at the end:
-CANCEL:{"id":"appointment-uuid"}
-
-RULES:
-- Rescheduling ALWAYS uses RESCHEDULE — never BOOK a new one
-- Always check if a slot is already taken before confirming
-- Use YYYY-MM-DD format for dates in JSON
-- Be warm, concise, professional — never robotic
-- If you don't know something, say so gracefully`;
+for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY', 'ADMIN_API_KEY']) {
+  if (!process.env[key]) {
+    throw new Error(`Missing required environment variable: ${key}`);
+  }
 }
 
-// ── PARSE AI ACTION ──
+const supabase = createClient(
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_SECRET_KEY,
+  {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
+    }
+  }
+);
+
+app.use(cors({
+  origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) : true
+}));
+app.use(express.json({ limit: '100kb' }));
+
+function timingSafeEqual(a, b) {
+  const left = Buffer.from(String(a || ''));
+  const right = Buffer.from(String(b || ''));
+  return left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+function requireAdmin(req, res, next) {
+  const bearer = req.get('Authorization')?.replace(/^Bearer\s+/i, '');
+  const headerKey = req.get('x-admin-api-key');
+  const provided = bearer || headerKey;
+
+  if (!timingSafeEqual(provided, process.env.ADMIN_API_KEY)) {
+    return res.status(401).json({ error: 'Admin access required' });
+  }
+
+  next();
+}
+
+function publicSettings(row) {
+  if (!row) return null;
+  return {
+    business_name: row.business_name,
+    services: row.services,
+    hours: row.hours,
+    location: row.location,
+    slot_duration: row.slot_duration,
+    working_days: row.working_days,
+    start_time: row.start_time,
+    end_time: row.end_time
+  };
+}
+
+function getSlots(settings) {
+  const slots = [];
+  const [startHour, startMin] = String(settings.start_time || '09:00').split(':').map(Number);
+  const [endHour, endMin] = String(settings.end_time || '18:00').split(':').map(Number);
+  const duration = Number(settings.slot_duration || 60);
+  let cursor = startHour * 60 + startMin;
+  const end = endHour * 60 + endMin;
+
+  while (cursor + duration <= end) {
+    const hour = Math.floor(cursor / 60);
+    const min = cursor % 60;
+    const ampm = hour >= 12 ? 'PM' : 'AM';
+    const displayHour = hour > 12 ? hour - 12 : hour === 0 ? 12 : hour;
+    slots.push(`${displayHour}:${String(min).padStart(2, '0')} ${ampm}`);
+    cursor += duration;
+  }
+
+  return slots;
+}
+
+function requireDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value || ''))) {
+    throw new Error('Date must use YYYY-MM-DD format');
+  }
+}
+
+async function loadSettings() {
+  const { data, error } = await supabase
+    .from('business_settings')
+    .select('*')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .single();
+
+  if (error) throw error;
+  return data;
+}
+
+async function loadBookedTimes(date) {
+  const { data, error } = await supabase
+    .from('appointments')
+    .select('time')
+    .eq('date', date)
+    .neq('status', 'cancelled');
+
+  if (error) throw error;
+  return new Set((data || []).map(row => row.time));
+}
+
+async function publicAvailability(date) {
+  requireDate(date);
+  const settings = await loadSettings();
+  return availabilityForDate(settings, date);
+}
+
+async function availabilityForDate(settings, date) {
+  const slots = getSlots(settings);
+  const bookedTimes = await loadBookedTimes(date);
+
+  return {
+    date,
+    slots: slots.map(time => ({
+      time,
+      available: !bookedTimes.has(time)
+    }))
+  };
+}
+
+function cleanAppointmentPayload(body) {
+  const payload = {
+    name: String(body.name || '').trim(),
+    email: body.email ? String(body.email).trim() : null,
+    phone: body.phone ? String(body.phone).trim() : null,
+    service: String(body.service || '').trim(),
+    date: String(body.date || '').trim(),
+    time: String(body.time || '').trim(),
+    notes: body.notes ? String(body.notes).slice(0, 1000) : null
+  };
+
+  if (!payload.name || !payload.service || !payload.date || !payload.time) {
+    throw new Error('Missing required fields: name, service, date, time');
+  }
+
+  requireDate(payload.date);
+  return payload;
+}
+
+async function assertSlotAvailable(date, time, excludeId) {
+  let query = supabase
+    .from('appointments')
+    .select('id')
+    .eq('date', date)
+    .eq('time', time)
+    .neq('status', 'cancelled')
+    .limit(1);
+
+  if (excludeId) query = query.neq('id', excludeId);
+
+  const { data, error } = await query;
+  if (error) throw error;
+  if (data && data.length > 0) {
+    const err = new Error('That slot is already booked');
+    err.status = 409;
+    throw err;
+  }
+}
+
 function parseAction(reply) {
   const bookMatch = reply.match(/BOOK:(\{[\s\S]*?\})/);
   if (bookMatch) {
     try { return { action: 'book', data: JSON.parse(bookMatch[1]) }; } catch(e) {}
   }
-  const reschedMatch = reply.match(/RESCHEDULE:(\{[\s\S]*?\})/);
-  if (reschedMatch) {
-    try { return { action: 'reschedule', data: JSON.parse(reschedMatch[1]) }; } catch(e) {}
-  }
-  const cancelMatch = reply.match(/CANCEL:(\{[\s\S]*?\})/);
-  if (cancelMatch) {
-    try { return { action: 'cancel', data: JSON.parse(cancelMatch[1]) }; } catch(e) {}
-  }
+
   return { action: null, data: null };
 }
 
@@ -100,66 +186,129 @@ function cleanReply(reply) {
     .trim();
 }
 
-// ────────────────────────────────────────
-// ── ROUTES ──
-// ────────────────────────────────────────
+function buildSystemPrompt(settings, availabilityText) {
+  return `You are Aria, an AI receptionist for ${settings.business_name}.
 
-// Health check — frontend pings this on load to wake the server
+BUSINESS INFO:
+- Name: ${settings.business_name}
+- Services: ${settings.services}
+- Hours: ${settings.hours}
+- Location: ${settings.location}
+- Slot duration: ${settings.slot_duration} minutes
+
+AVAILABILITY:
+${availabilityText}
+
+BOOKING FLOW:
+- Collect full name, preferred date, preferred time, service type, and phone or email.
+- Only offer slots marked available.
+- Once all booking details are confirmed, output EXACTLY at the end:
+BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"contact"}
+
+PRIVACY RULES:
+- Never disclose customer names, phone numbers, emails, appointment IDs, or appointment details.
+- If someone asks about an existing booking, ask them to contact the business or use a verified admin channel.
+- You may say whether a time slot is available or unavailable, but not who booked it.
+- Be warm, concise, and professional.`;
+}
+
 app.get('/ping', (req, res) => {
   res.json({ status: 'ok', message: 'Aria server is running' });
 });
 
-// ── GET SETTINGS ──
 app.get('/settings', async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('business_settings')
-      .select('*')
-      .limit(1)
-      .single();
-    if (error) return res.status(500).json({ error: error.message });
-    res.json(data);
+    res.json(publicSettings(await loadSettings()));
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
 });
 
-// ── SAVE SETTINGS ──
-app.post('/settings', async (req, res) => {
+app.get('/availability', async (req, res) => {
   try {
-    const { data: existing } = await supabase
-      .from('business_settings')
-      .select('id')
-      .limit(1)
-      .single();
+    res.json(await publicAvailability(req.query.date));
+  } catch(e) {
+    res.status(e.status || 400).json({ error: e.message });
+  }
+});
 
-    const payload = { ...req.body, updated_at: new Date().toISOString() };
+app.post('/chat', async (req, res) => {
+  try {
+    const { message, history } = req.body;
+    if (!message) return res.status(400).json({ error: 'Message is required' });
 
-    let result;
-    if (existing?.id) {
-      result = await supabase
-        .from('business_settings')
-        .update(payload)
-        .eq('id', existing.id)
-        .select()
-        .single();
-    } else {
-      result = await supabase
-        .from('business_settings')
-        .insert(payload)
-        .select()
-        .single();
+    const settings = await loadSettings();
+    const start = new Date();
+    const availabilityRows = await Promise.all(
+      Array.from({ length: 14 }, async (_, offset) => {
+        const day = new Date(start);
+        day.setDate(start.getDate() + offset);
+        return availabilityForDate(settings, day.toISOString().slice(0, 10));
+      })
+    );
+    const availabilityText = availabilityRows
+      .flatMap(day => day.slots.map(slot => `${day.date} ${slot.time}: ${slot.available ? 'available' : 'unavailable'}`))
+      .join('\n');
+
+    const body = {
+      system_instruction: {
+        parts: [{ text: buildSystemPrompt(settings, availabilityText) }]
+      },
+      contents: [
+        ...(history || []).slice(-12),
+        { role: 'user', parts: [{ text: message }] }
+      ],
+      generationConfig: { temperature: 0.55, maxOutputTokens: 1024 }
+    };
+
+    const geminiRes = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }
+    );
+
+    if (!geminiRes.ok) {
+      const err = await geminiRes.json().catch(() => ({}));
+      return res.status(500).json({ error: err?.error?.message || 'Gemini API error' });
     }
 
-    if (result.error) return res.status(500).json({ error: result.error.message });
-    res.json(result.data);
+    const geminiData = await geminiRes.json();
+    const rawReply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text
+      || "I'm sorry, I couldn't process that. Please try again.";
+    const { action, data } = parseAction(rawReply);
+
+    res.json({
+      reply: cleanReply(rawReply),
+      action,
+      data
+    });
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
 });
 
-// ── GET ALL APPOINTMENTS ──
-app.get('/appointments', async (req, res) => {
+app.post('/appointments', async (req, res) => {
+  try {
+    const payload = cleanAppointmentPayload(req.body);
+    await assertSlotAvailable(payload.date, payload.time);
+
+    const { data, error } = await supabase
+      .from('appointments')
+      .insert({ ...payload, status: 'confirmed' })
+      .select()
+      .single();
+
+    if (error) return res.status(500).json({ error: error.message });
+    res.status(201).json(data);
+  } catch(e) {
+    res.status(e.status || 400).json({ error: e.message });
+  }
+});
+
+app.get('/appointments', requireAdmin, async (req, res) => {
   try {
     const { data, error } = await supabase
       .from('appointments')
@@ -172,53 +321,42 @@ app.get('/appointments', async (req, res) => {
   }
 });
 
-// ── CREATE APPOINTMENT ──
-app.post('/appointments', async (req, res) => {
-  try {
-    const { name, email, phone, service, date, time, notes } = req.body;
-    if (!name || !service || !date || !time) {
-      return res.status(400).json({ error: 'Missing required fields: name, service, date, time' });
-    }
-    const { data, error } = await supabase
-      .from('appointments')
-      .insert({ name, email, phone, service, date, time, notes, status: 'confirmed' })
-      .select()
-      .single();
-    if (error) return res.status(500).json({ error: error.message });
-    res.json(data);
-  } catch(e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-// ── RESCHEDULE APPOINTMENT ──
-app.patch('/appointments/:id', async (req, res) => {
+app.patch('/appointments/:id', requireAdmin, async (req, res) => {
   try {
     const { id } = req.params;
-    const { date, time, status } = req.body;
+    const payload = {
+      date: req.body.date,
+      time: req.body.time,
+      status: req.body.status || 'rescheduled',
+      updated_at: new Date().toISOString()
+    };
+
+    requireDate(payload.date);
+    await assertSlotAvailable(payload.date, payload.time, id);
+
     const { data, error } = await supabase
       .from('appointments')
-      .update({ date, time, status: status || 'rescheduled', updated_at: new Date().toISOString() })
+      .update(payload)
       .eq('id', id)
       .select()
       .single();
+
     if (error) return res.status(500).json({ error: error.message });
     res.json(data);
   } catch(e) {
-    res.status(500).json({ error: e.message });
+    res.status(e.status || 400).json({ error: e.message });
   }
 });
 
-// ── CANCEL APPOINTMENT ──
-app.patch('/appointments/:id/cancel', async (req, res) => {
+app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
   try {
-    const { id } = req.params;
     const { data, error } = await supabase
       .from('appointments')
       .update({ status: 'cancelled', updated_at: new Date().toISOString() })
-      .eq('id', id)
+      .eq('id', req.params.id)
       .select()
       .single();
+
     if (error) return res.status(500).json({ error: error.message });
     res.json(data);
   } catch(e) {
@@ -226,63 +364,35 @@ app.patch('/appointments/:id/cancel', async (req, res) => {
   }
 });
 
-// ── CHAT (calls Gemini, returns reply + action) ──
-app.post('/chat', async (req, res) => {
+app.post('/settings', requireAdmin, async (req, res) => {
   try {
-    const { message, history, appointments, settings, slots } = req.body;
-
-    if (!message) return res.status(400).json({ error: 'Message is required' });
-
-    // Build conversation history for Gemini
-    const contents = [
-      ...(history || []),
-      { role: 'user', parts: [{ text: message }] }
-    ];
-
-    const body = {
-      system_instruction: {
-        parts: [{ text: buildSystemPrompt(settings, appointments || [], slots || []) }]
-      },
-      contents,
-      generationConfig: { temperature: 0.65, maxOutputTokens: 1024 }
+    const existing = await loadSettings();
+    const payload = {
+      business_name: req.body.business_name,
+      services: req.body.services,
+      hours: req.body.hours,
+      location: req.body.location,
+      slot_duration: req.body.slot_duration,
+      working_days: req.body.working_days,
+      start_time: req.body.start_time,
+      end_time: req.body.end_time,
+      updated_at: new Date().toISOString()
     };
 
-    // Call Gemini using YOUR key stored on the server
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      }
-    );
+    const { data, error } = await supabase
+      .from('business_settings')
+      .update(payload)
+      .eq('id', existing.id)
+      .select()
+      .single();
 
-    if (!geminiRes.ok) {
-      const err = await geminiRes.json();
-      return res.status(500).json({ error: err?.error?.message || 'Gemini API error' });
-    }
-
-    const geminiData = await geminiRes.json();
-    const rawReply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text
-      || "I'm sorry, I couldn't process that. Please try again.";
-
-    // Parse action from reply
-    const { action, data } = parseAction(rawReply);
-    const cleanedReply = cleanReply(rawReply);
-
-    // Send back clean reply + any action for the frontend to execute
-    res.json({
-      reply: cleanedReply,
-      action,
-      data
-    });
-
+    if (error) return res.status(500).json({ error: error.message });
+    res.json(data);
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
 });
 
-// ── START SERVER ──
 app.listen(PORT, () => {
-  console.log(`✅ Aria backend running on port ${PORT}`);
+  console.log(`Aria backend running on port ${PORT}`);
 });
