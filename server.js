@@ -4,6 +4,7 @@ const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -24,6 +25,17 @@ const supabase = createClient(
     }
   }
 );
+
+// Email transporter setup
+const transporter = nodemailer.createTransport({
+  host: process.env.SMTP_HOST || 'smtp.gmail.com',
+  port: Number(process.env.SMTP_PORT) || 587,
+  secure: false,
+  auth: {
+    user: process.env.AI_EMAIL,
+    pass: process.env.AI_EMAIL_PASSWORD
+  }
+});
 
 app.use(cors({
   origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) : true
@@ -212,6 +224,25 @@ PRIVACY RULES:
 - Be warm, concise, and professional.`;
 }
 
+
+async function sendNotificationEmail({ to, subject, html, text }) {
+  try {
+    const info = await transporter.sendMail({
+      from: `"Aria AI Receptionist" <${process.env.AI_EMAIL}>`,
+      to,
+      subject,
+      html,
+      text
+    });
+    console.log('Email sent:', info.messageId);
+    return info;
+  } catch (err) {
+    console.error('Email failed:', err.message);
+    // Don't throw - email failure shouldn't break the booking flow
+    return null;
+  }
+}
+
 app.get('/ping', (req, res) => {
   res.json({ status: 'ok', message: 'Aria server is running' });
 });
@@ -302,6 +333,49 @@ app.post('/appointments', async (req, res) => {
       .single();
 
     if (error) return res.status(500).json({ error: error.message });
+
+    // Send confirmation emails
+    const settings = await loadSettings();
+    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+
+    // Email to customer
+    if (payload.email) {
+      await sendNotificationEmail({
+        to: payload.email,
+        subject: `Appointment Confirmed - ${settings.business_name}`,
+        html: `
+          <h2>Your appointment is confirmed!</h2>
+          <p><strong>Business:</strong> ${settings.business_name}</p>
+          <p><strong>Service:</strong> ${payload.service}</p>
+          <p><strong>Date:</strong> ${payload.date}</p>
+          <p><strong>Time:</strong> ${payload.time}</p>
+          <p><strong>Name:</strong> ${payload.name}</p>
+          ${payload.phone ? `<p><strong>Phone:</strong> ${payload.phone}</p>` : ''}
+          <p>If you need to reschedule or cancel, please contact us.</p>
+        `,
+        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}.`
+      });
+    }
+
+    // Email to business
+    if (businessEmail) {
+      await sendNotificationEmail({
+        to: businessEmail,
+        subject: `New Booking - ${payload.service}`,
+        html: `
+          <h2>New appointment booked!</h2>
+          <p><strong>Customer:</strong> ${payload.name}</p>
+          <p><strong>Service:</strong> ${payload.service}</p>
+          <p><strong>Date:</strong> ${payload.date}</p>
+          <p><strong>Time:</strong> ${payload.time}</p>
+          <p><strong>Email:</strong> ${payload.email || 'Not provided'}</p>
+          <p><strong>Phone:</strong> ${payload.phone || 'Not provided'}</p>
+          ${payload.notes ? `<p><strong>Notes:</strong> ${payload.notes}</p>` : ''}
+        `,
+        text: `New booking from ${payload.name} for ${payload.service} on ${payload.date} at ${payload.time}.`
+      });
+    }
+
     res.status(201).json(data);
   } catch(e) {
     res.status(e.status || 400).json({ error: e.message });
@@ -334,6 +408,13 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
     requireDate(payload.date);
     await assertSlotAvailable(payload.date, payload.time, id);
 
+    // Get original appointment for email notification
+    const { data: original } = await supabase
+      .from('appointments')
+      .select('*')
+      .eq('id', id)
+      .single();
+
     const { data, error } = await supabase
       .from('appointments')
       .update(payload)
@@ -342,6 +423,43 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
       .single();
 
     if (error) return res.status(500).json({ error: error.message });
+
+    // Send reschedule notification emails
+    const settings = await loadSettings();
+    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+
+    if (original.email) {
+      await sendNotificationEmail({
+        to: original.email,
+        subject: `Appointment Rescheduled - ${settings.business_name}`,
+        html: `
+          <h2>Your appointment has been rescheduled</h2>
+          <p><strong>Business:</strong> ${settings.business_name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>New Date:</strong> ${payload.date}</p>
+          <p><strong>New Time:</strong> ${payload.time}</p>
+          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+        `,
+        text: `Your appointment with ${settings.business_name} has been rescheduled to ${payload.date} at ${payload.time}.`
+      });
+    }
+
+    if (businessEmail) {
+      await sendNotificationEmail({
+        to: businessEmail,
+        subject: `Appointment Rescheduled - ${original.name}`,
+        html: `
+          <h2>Appointment rescheduled</h2>
+          <p><strong>Customer:</strong> ${original.name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>New Date:</strong> ${payload.date}</p>
+          <p><strong>New Time:</strong> ${payload.time}</p>
+          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+        `,
+        text: `Appointment for ${original.name} rescheduled to ${payload.date} at ${payload.time}.`
+      });
+    }
+
     res.json(data);
   } catch(e) {
     res.status(e.status || 400).json({ error: e.message });
@@ -350,6 +468,13 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
 
 app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
   try {
+    // Get original appointment for email notification
+    const { data: original } = await supabase
+      .from('appointments')
+      .select('*')
+      .eq('id', req.params.id)
+      .single();
+
     const { data, error } = await supabase
       .from('appointments')
       .update({ status: 'cancelled', updated_at: new Date().toISOString() })
@@ -358,6 +483,42 @@ app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
       .single();
 
     if (error) return res.status(500).json({ error: error.message });
+
+    // Send cancellation emails
+    const settings = await loadSettings();
+    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+
+    if (original.email) {
+      await sendNotificationEmail({
+        to: original.email,
+        subject: `Appointment Cancelled - ${settings.business_name}`,
+        html: `
+          <h2>Your appointment has been cancelled</h2>
+          <p><strong>Business:</strong> ${settings.business_name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>Date:</strong> ${original.date}</p>
+          <p><strong>Time:</strong> ${original.time}</p>
+          <p>If you have questions, please contact us.</p>
+        `,
+        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled.`
+      });
+    }
+
+    if (businessEmail) {
+      await sendNotificationEmail({
+        to: businessEmail,
+        subject: `Appointment Cancelled - ${original.name}`,
+        html: `
+          <h2>Appointment cancelled</h2>
+          <p><strong>Customer:</strong> ${original.name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>Date:</strong> ${original.date}</p>
+          <p><strong>Time:</strong> ${original.time}</p>
+        `,
+        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled.`
+      });
+    }
+
     res.json(data);
   } catch(e) {
     res.status(500).json({ error: e.message });
