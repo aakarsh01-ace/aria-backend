@@ -4,7 +4,8 @@ const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
-const nodemailer = require('nodemailer');
+const { Resend } = require('resend');
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -26,16 +27,7 @@ const supabase = createClient(
   }
 );
 
-// Email transporter setup
-const transporter = nodemailer.createTransport({
-  host: 'smtp.resend.com',
-  port: 465,
-  secure: true,
-  auth: {
-    user: 'resend',
-    pass: process.env.RESEND_API_KEY
-  }
-});
+
 
 app.use(cors({
   origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) : true
@@ -231,15 +223,21 @@ PRIVACY RULES:
 
 async function sendNotificationEmail({ to, subject, html, text }) {
   try {
-    const info = await transporter.sendMail({
-      from: `"Aria AI Receptionist" <onboarding@resend.dev>`,
+    const { data, error } = await resend.emails.send({
+      from: 'Aria AI Receptionist <onboarding@resend.dev>',
       to,
       subject,
       html,
       text
     });
-    console.log('Email sent:', info.messageId);
-    return info;
+
+    if (error) {
+      console.error('Email failed:', error);
+      return null;
+    }
+
+    console.log('Email sent:', data.id);
+    return data;
   } catch (err) {
     console.error('Email failed:', err.message);
     // Don't throw - email failure shouldn't break the booking flow
