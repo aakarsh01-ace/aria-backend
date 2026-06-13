@@ -28,12 +28,12 @@ const supabase = createClient(
 
 // Email transporter setup
 const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || 'smtp.gmail.com',
-  port: Number(process.env.SMTP_PORT) || 587,
-  secure: false,
+  host: 'smtp.resend.com',
+  port: 465,
+  secure: true,
   auth: {
-    user: process.env.GMAIL_USER,
-    pass: process.env.GMAIL_APP_PASSWORD
+    user: 'resend',
+    pass: process.env.RESEND_API_KEY
   }
 });
 
@@ -232,7 +232,7 @@ PRIVACY RULES:
 async function sendNotificationEmail({ to, subject, html, text }) {
   try {
     const info = await transporter.sendMail({
-      from: `"Aria AI Receptionist" <${process.env.GMAIL_USER}>`,
+      from: `"Aria AI Receptionist" <onboarding@resend.dev>`,
       to,
       subject,
       html,
