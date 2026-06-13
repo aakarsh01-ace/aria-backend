@@ -9,7 +9,7 @@ const nodemailer = require('nodemailer');
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY', 'ADMIN_API_KEY']) {
+for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY']) {
   if (!process.env[key]) {
     throw new Error(`Missing required environment variable: ${key}`);
   }
@@ -32,8 +32,8 @@ const transporter = nodemailer.createTransport({
   port: Number(process.env.SMTP_PORT) || 587,
   secure: false,
   auth: {
-    user: process.env.AI_EMAIL,
-    pass: process.env.AI_EMAIL_PASSWORD
+    user: process.env.GMAIL_USER,
+    pass: process.env.GMAIL_APP_PASSWORD
   }
 });
 
@@ -49,6 +49,10 @@ function timingSafeEqual(a, b) {
 }
 
 function requireAdmin(req, res, next) {
+  if (!process.env.ADMIN_API_KEY) {
+    return res.status(401).json({ error: 'Admin access not configured' });
+  }
+
   const bearer = req.get('Authorization')?.replace(/^Bearer\s+/i, '');
   const headerKey = req.get('x-admin-api-key');
   const provided = bearer || headerKey;
@@ -228,7 +232,7 @@ PRIVACY RULES:
 async function sendNotificationEmail({ to, subject, html, text }) {
   try {
     const info = await transporter.sendMail({
-      from: `"Aria AI Receptionist" <${process.env.AI_EMAIL}>`,
+      from: `"Aria AI Receptionist" <${process.env.GMAIL_USER}>`,
       to,
       subject,
       html,
@@ -336,7 +340,7 @@ app.post('/appointments', async (req, res) => {
 
     // Send confirmation emails
     const settings = await loadSettings();
-    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     // Email to customer
     if (payload.email) {
@@ -426,7 +430,7 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
 
     // Send reschedule notification emails
     const settings = await loadSettings();
-    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     if (original.email) {
       await sendNotificationEmail({
@@ -486,7 +490,7 @@ app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
 
     // Send cancellation emails
     const settings = await loadSettings();
-    const businessEmail = process.env.BUSINESS_EMAIL || settings.business_email;
+    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     if (original.email) {
       await sendNotificationEmail({
