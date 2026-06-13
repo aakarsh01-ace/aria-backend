@@ -4,8 +4,8 @@ const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
-const { Resend } = require('resend');
-const resend = new Resend(process.env.RESEND_API_KEY);
+const sgMail = require('@sendgrid/mail');
+sgMail.setApiKey(process.env.SENDGRID_API_KEY);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -223,21 +223,17 @@ PRIVACY RULES:
 
 async function sendNotificationEmail({ to, subject, html, text }) {
   try {
-    const { data, error } = await resend.emails.send({
-      from: 'Aria AI Receptionist <onboarding@resend.dev>',
+    const msg = {
       to,
+      from: 'Aria AI Receptionist <manalpha2002@gmail.com>',
       subject,
       html,
       text
-    });
-
-    if (error) {
-      console.error('Email failed:', error);
-      return null;
-    }
-
-    console.log('Email sent:', data.id);
-    return data;
+    };
+    
+    await sgMail.send(msg);
+    console.log('Email sent to:', to);
+    return { id: 'sendgrid-' + Date.now() };
   } catch (err) {
     console.error('Email failed:', err.message);
     // Don't throw - email failure shouldn't break the booking flow
