@@ -183,6 +183,16 @@ function parseAction(reply) {
     try { return { action: 'book', data: JSON.parse(bookMatch[1]) }; } catch(e) {}
   }
 
+  const rescheduleMatch = reply.match(/RESCHEDULE:(\{[\s\S]*?\})/);
+  if (rescheduleMatch) {
+    try { return { action: 'reschedule', data: JSON.parse(rescheduleMatch[1]) }; } catch(e) {}
+  }
+
+  const cancelMatch = reply.match(/CANCEL:(\{[\s\S]*?\})/);
+  if (cancelMatch) {
+    try { return { action: 'cancel', data: JSON.parse(cancelMatch[1]) }; } catch(e) {}
+  }
+
   return { action: null, data: null };
 }
 
@@ -211,7 +221,7 @@ BOOKING FLOW:
 - Collect full name, preferred date, preferred time, service type, and phone or email.
 - Only offer slots marked available.
 - Once all booking details are confirmed, output EXACTLY at the end:
-BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"phone-number", "email":"email-address"}
+BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"contact"}
 
 PRIVACY RULES:
 - Never disclose customer names, phone numbers, emails, appointment IDs, or appointment details.
@@ -546,6 +556,156 @@ app.post('/settings', requireAdmin, async (req, res) => {
       .single();
 
     if (error) return res.status(500).json({ error: error.message });
+    res.json(data);
+  } catch(e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+
+// Customer reschedule endpoint (no admin required)
+app.post('/appointments/:id/reschedule', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { date, time, email } = req.body;
+
+    if (!date || !time) {
+      return res.status(400).json({ error: 'Date and time required' });
+    }
+
+    requireDate(date);
+    await assertSlotAvailable(date, time, id);
+
+    // Get original appointment
+    const { data: original } = await supabase
+      .from('appointments')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (!original) {
+      return res.status(404).json({ error: 'Appointment not found' });
+    }
+
+    // Update appointment
+    const { data, error } = await supabase
+      .from('appointments')
+      .update({ date, time, status: 'rescheduled', updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    // Send emails
+    const settings = await loadSettings();
+    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
+
+    // Email to customer
+    if (original.email || email) {
+      await sendNotificationEmail({
+        to: original.email || email,
+        subject: `Appointment Rescheduled - ${settings.business_name}`,
+        html: `
+          <h2>Your appointment has been rescheduled</h2>
+          <p><strong>Business:</strong> ${settings.business_name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>New Date:</strong> ${date}</p>
+          <p><strong>New Time:</strong> ${time}</p>
+          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+        `,
+        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}.`
+      });
+    }
+
+    // Email to business
+    if (businessEmail) {
+      await sendNotificationEmail({
+        to: businessEmail,
+        subject: `Appointment Rescheduled - ${original.name}`,
+        html: `
+          <h2>Appointment rescheduled by customer</h2>
+          <p><strong>Customer:</strong> ${original.name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>New Date:</strong> ${date}</p>
+          <p><strong>New Time:</strong> ${time}</p>
+          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+          <p><strong>Email:</strong> ${original.email || email || 'Not provided'}</p>
+        `,
+        text: `Appointment for ${original.name} rescheduled to ${date} at ${time}.`
+      });
+    }
+
+    res.json(data);
+  } catch(e) {
+    res.status(e.status || 400).json({ error: e.message });
+  }
+});
+
+// Customer cancel endpoint (no admin required)
+app.post('/appointments/:id/cancel', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { email } = req.body;
+
+    // Get original appointment
+    const { data: original } = await supabase
+      .from('appointments')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (!original) {
+      return res.status(404).json({ error: 'Appointment not found' });
+    }
+
+    // Update status
+    const { data, error } = await supabase
+      .from('appointments')
+      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    // Send emails
+    const settings = await loadSettings();
+    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
+
+    // Email to customer
+    if (original.email || email) {
+      await sendNotificationEmail({
+        to: original.email || email,
+        subject: `Appointment Cancelled - ${settings.business_name}`,
+        html: `
+          <h2>Your appointment has been cancelled</h2>
+          <p><strong>Business:</strong> ${settings.business_name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>Date:</strong> ${original.date}</p>
+          <p><strong>Time:</strong> ${original.time}</p>
+          <p>If you have questions, please contact us.</p>
+        `,
+        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled.`
+      });
+    }
+
+    // Email to business
+    if (businessEmail) {
+      await sendNotificationEmail({
+        to: businessEmail,
+        subject: `Appointment Cancelled - ${original.name}`,
+        html: `
+          <h2>Appointment cancelled by customer</h2>
+          <p><strong>Customer:</strong> ${original.name}</p>
+          <p><strong>Service:</strong> ${original.service}</p>
+          <p><strong>Date:</strong> ${original.date}</p>
+          <p><strong>Time:</strong> ${original.time}</p>
+        `,
+        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled.`
+      });
+    }
+
     res.json(data);
   } catch(e) {
     res.status(500).json({ error: e.message });
