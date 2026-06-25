@@ -223,6 +223,21 @@ BOOKING FLOW:
 - Once all booking details are confirmed, output EXACTLY at the end:
 BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"contact"}
 
+RESCHEDULING FLOW:
+- If customer wants to reschedule, you MUST ask for their email address first.
+- Say: "To help you reschedule, could you please provide the email address you used for the booking?"
+- Once you have the email, find their booking and ask for new preferred date and time.
+- Check availability and confirm.
+- Output EXACTLY at the end:
+RESCHEDULE:{"id":"appointment-id","date":"YYYY-MM-DD","time":"H:MM AM/PM","email":"customer-email"}
+
+CANCELLATION FLOW:
+- If customer wants to cancel, you MUST ask for their email address first.
+- Say: "To help you cancel, could you please provide the email address you used for the booking?"
+- Once you have the email, find their booking and confirm the cancellation.
+- Output EXACTLY at the end:
+CANCEL:{"id":"appointment-id","email":"customer-email"}
+
 PRIVACY RULES:
 - Never disclose customer names, phone numbers, emails, appointment IDs, or appointment details.
 - If someone asks about an existing booking, ask them to contact the business or use a verified admin channel.
@@ -602,9 +617,11 @@ app.post('/appointments/:id/reschedule', async (req, res) => {
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     // Email to customer
-    if (original.email || email) {
+    const customerEmail = email || original.email;
+    console.log('DEBUG - Reschedule customer email:', customerEmail);
+    if (customerEmail) {
       await sendNotificationEmail({
-        to: original.email || email,
+        to: customerEmail,
         subject: `Appointment Rescheduled - ${settings.business_name}`,
         html: `
           <h2>Your appointment has been rescheduled</h2>
@@ -674,9 +691,11 @@ app.post('/appointments/:id/cancel', async (req, res) => {
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     // Email to customer
-    if (original.email || email) {
+    const customerEmail = email || original.email;
+    console.log('DEBUG - Reschedule customer email:', customerEmail);
+    if (customerEmail) {
       await sendNotificationEmail({
-        to: original.email || email,
+        to: customerEmail,
         subject: `Appointment Cancelled - ${settings.business_name}`,
         html: `
           <h2>Your appointment has been cancelled</h2>
