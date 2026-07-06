@@ -250,7 +250,7 @@ async function sendNotificationEmail({ to, subject, html, text }) {
   try {
     const msg = {
       to,
-      from: 'Aria AI Receptionist <manalpha2002@gmail.com>',
+      from: 'Aria AI Receptionist <receptionistaria@gmail.com>',
       subject,
       html,
       text
