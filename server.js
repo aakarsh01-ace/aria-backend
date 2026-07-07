@@ -247,6 +247,10 @@ PRIVACY RULES:
 
 
 async function sendNotificationEmail({ to, subject, html, text }) {
+  console.log('=== EMAIL ATTEMPT ===');
+  console.log('To:', to);
+  console.log('Subject:', subject);
+  
   try {
     const msg = {
       to,
@@ -256,12 +260,16 @@ async function sendNotificationEmail({ to, subject, html, text }) {
       text
     };
     
-    await sgMail.send(msg);
-    console.log('Email sent to:', to);
+    const [response] = await sgMail.send(msg);
+    console.log('✅ EMAIL SENT to:', to, '| Status:', response.statusCode);
     return { id: 'sendgrid-' + Date.now() };
   } catch (err) {
-    console.error('Email failed:', err.message);
-    // Don't throw - email failure shouldn't break the booking flow
+    console.error('❌ EMAIL FAILED to:', to);
+    console.error('Error:', err.message);
+    if (err.response) {
+      console.error('Status:', err.response.statusCode);
+      console.error('Body:', JSON.stringify(err.response.body, null, 2));
+    }
     return null;
   }
 }
@@ -347,6 +355,10 @@ app.post('/chat', async (req, res) => {
 app.post('/appointments', async (req, res) => {
   try {
     const payload = cleanAppointmentPayload(req.body);
+    console.log('=== BOOKING PAYLOAD ===');
+    console.log('Email:', payload.email);
+    console.log('Phone:', payload.phone);
+    console.log('Has email?', !!payload.email);
     await assertSlotAvailable(payload.date, payload.time);
 
     const { data, error } = await supabase
