@@ -218,10 +218,12 @@ AVAILABILITY:
 ${availabilityText}
 
 BOOKING FLOW:
-- Collect full name, preferred date, preferred time, service type, and phone or email.
+- Collect full name, preferred date, preferred time, service type, email, and phone.
+- Email is MANDATORY. Always ask for it if not provided. Phone is optional.
 - Only offer slots marked available.
 - Once all booking details are confirmed, output EXACTLY at the end:
-BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","phone":"contact"}
+BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","email":"customer@email.com","phone":"optional-phone"}
+- IMPORTANT: The email field MUST be present in the BOOK JSON. Never omit it.
 
 RESCHEDULING FLOW:
 - If customer wants to reschedule, you MUST ask for their email address first.
@@ -341,6 +343,9 @@ app.post('/chat', async (req, res) => {
     const rawReply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text
       || "I'm sorry, I couldn't process that. Please try again.";
     const { action, data } = parseAction(rawReply);
+    console.log('=== GEMINI ACTION ===');
+    console.log('Action:', action);
+    console.log('Data:', JSON.stringify(data, null, 2));
 
     res.json({
       reply: cleanReply(rawReply),
