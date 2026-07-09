@@ -645,13 +645,13 @@ app.post('/appointments/reschedule', async (req, res) => {
     if (error) return res.status(500).json({ error: error.message });
 
     // Update Google Calendar if event exists
-    if (original.calendar_event_id) {
-      try {
-        await updateCalendarEvent(original.calendar_event_id, data, await loadSettings());
-      } catch (calErr) {
-        console.error('Calendar update failed:', calErr.message);
-      }
-    }
+    //if (original.calendar_event_id) {
+      //try {
+        //await updateCalendarEvent(original.calendar_event_id, data, await loadSettings());
+      //} catch (calErr) {
+        //console.error('Calendar update failed:', calErr.message);
+      //}
+    //}
 
     // Send emails
     const settings = await loadSettings();
@@ -739,13 +739,13 @@ app.post('/appointments/cancel', async (req, res) => {
     if (error) return res.status(500).json({ error: error.message });
 
     // Delete from Google Calendar if event exists
-    if (original.calendar_event_id) {
-      try {
-        await deleteCalendarEvent(original.calendar_event_id);
-      } catch (calErr) {
-        console.error('Calendar delete failed:', calErr.message);
-      }
-    }
+    //if (original.calendar_event_id) {
+      //try {
+        //await deleteCalendarEvent(original.calendar_event_id);
+      //} catch (calErr) {
+        //console.error('Calendar delete failed:', calErr.message);
+      //}
+    //}
 
     // Send emails
     const settings = await loadSettings();
