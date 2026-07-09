@@ -27,10 +27,8 @@ const supabase = createClient(
   }
 );
 
-
-
 app.use(cors({
-  origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()) : true
+  origin: process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim().replace(/\/$/, '')) : true
 }));
 app.use(express.json({ limit: '100kb' }));
 
@@ -251,7 +249,6 @@ PRIVACY RULES:
 - Be warm, concise, and professional.`;
 }
 
-
 async function sendNotificationEmail({ to, subject, html, text }) {
   console.log('=== EMAIL ATTEMPT ===');
   console.log('To:', to);
@@ -395,9 +392,10 @@ app.post('/appointments', async (req, res) => {
           <p><strong>Time:</strong> ${payload.time}</p>
           <p><strong>Name:</strong> ${payload.name}</p>
           ${payload.phone ? `<p><strong>Phone:</strong> ${payload.phone}</p>` : ''}
-          <p>If you need to reschedule or cancel, please contact us.</p>
+          <p><strong>Reference ID:</strong> ${data.id}</p>
+          <p>Save this reference ID for rescheduling or cancellation.</p>
         `,
-        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}.`
+        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}`
       });
     }
 
@@ -452,7 +450,6 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
     requireDate(payload.date);
     await assertSlotAvailable(payload.date, payload.time, id);
 
-    // Get original appointment for email notification
     const { data: original } = await supabase
       .from('appointments')
       .select('*')
@@ -468,7 +465,6 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    // Send reschedule notification emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
@@ -512,7 +508,6 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
 
 app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
   try {
-    // Get original appointment for email notification
     const { data: original } = await supabase
       .from('appointments')
       .select('*')
@@ -528,7 +523,6 @@ app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    // Send cancellation emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
@@ -598,7 +592,6 @@ app.post('/settings', requireAdmin, async (req, res) => {
   }
 });
 
-
 // Customer reschedule endpoint (no admin required)
 app.post('/appointments/reschedule', async (req, res) => {
   try {
@@ -610,7 +603,6 @@ app.post('/appointments/reschedule', async (req, res) => {
 
     requireDate(date);
     
-    // Find appointment by ID and verify email
     const { data: original, error: findError } = await supabase
       .from('appointments')
       .select('*')
@@ -621,7 +613,6 @@ app.post('/appointments/reschedule', async (req, res) => {
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
-    // Verify email matches
     const providedEmail = String(email).trim().toLowerCase();
     const storedEmail = String(original.email || '').trim().toLowerCase();
     if (providedEmail !== storedEmail) {
@@ -634,7 +625,6 @@ app.post('/appointments/reschedule', async (req, res) => {
 
     await assertSlotAvailable(date, time, id);
 
-    // Update appointment
     const { data, error } = await supabase
       .from('appointments')
       .update({ date, time, status: 'rescheduled', updated_at: new Date().toISOString() })
@@ -644,16 +634,6 @@ app.post('/appointments/reschedule', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    // Update Google Calendar if event exists
-    //if (original.calendar_event_id) {
-      //try {
-        //await updateCalendarEvent(original.calendar_event_id, data, await loadSettings());
-      //} catch (calErr) {
-        //console.error('Calendar update failed:', calErr.message);
-      //}
-    //}
-
-    // Send emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
@@ -706,7 +686,6 @@ app.post('/appointments/cancel', async (req, res) => {
       return res.status(400).json({ error: 'Appointment ID and email are required' });
     }
 
-    // Find appointment by ID and verify email
     const { data: original, error: findError } = await supabase
       .from('appointments')
       .select('*')
@@ -717,7 +696,6 @@ app.post('/appointments/cancel', async (req, res) => {
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
-    // Verify email matches
     const providedEmail = String(email).trim().toLowerCase();
     const storedEmail = String(original.email || '').trim().toLowerCase();
     if (providedEmail !== storedEmail) {
@@ -728,7 +706,6 @@ app.post('/appointments/cancel', async (req, res) => {
       return res.status(400).json({ error: 'Appointment is already cancelled' });
     }
 
-    // Update status
     const { data, error } = await supabase
       .from('appointments')
       .update({ status: 'cancelled', updated_at: new Date().toISOString() })
@@ -738,16 +715,6 @@ app.post('/appointments/cancel', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    // Delete from Google Calendar if event exists
-    //if (original.calendar_event_id) {
-      //try {
-        //await deleteCalendarEvent(original.calendar_event_id);
-      //} catch (calErr) {
-        //console.error('Calendar delete failed:', calErr.message);
-      //}
-    //}
-
-    // Send emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
@@ -788,4 +755,8 @@ app.post('/appointments/cancel', async (req, res) => {
   } catch(e) {
     res.status(e.status || 500).json({ error: e.message });
   }
+});
+
+app.listen(PORT, () => {
+  console.log(`Aria backend running on port ${PORT}`);
 });
