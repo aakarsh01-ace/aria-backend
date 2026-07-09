@@ -226,17 +226,21 @@ BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Serv
 - IMPORTANT: The email field MUST be present in the BOOK JSON. Never omit it.
 
 RESCHEDULING FLOW:
-- If customer wants to reschedule, you MUST ask for their email address first.
-- Say: "To help you reschedule, could you please provide the email address you used for the booking?"
-- Once you have the email, find their booking and ask for new preferred date and time.
+- If customer wants to reschedule, you MUST ask for:
+  1. Their appointment reference ID (shown after booking)
+  2. Their email address (for verification)
+- Verify the ID and email match a confirmed booking.
+- Ask for new preferred date and time.
 - Check availability and confirm.
 - Output EXACTLY at the end:
 RESCHEDULE:{"id":"appointment-id","date":"YYYY-MM-DD","time":"H:MM AM/PM","email":"customer-email"}
 
 CANCELLATION FLOW:
-- If customer wants to cancel, you MUST ask for their email address first.
-- Say: "To help you cancel, could you please provide the email address you used for the booking?"
-- Once you have the email, find their booking and confirm the cancellation.
+- If customer wants to cancel, you MUST ask for:
+  1. Their appointment reference ID (shown after booking)
+  2. Their email address (for verification)
+- Verify the ID and email match a confirmed booking.
+- Confirm the cancellation.
 - Output EXACTLY at the end:
 CANCEL:{"id":"appointment-id","email":"customer-email"}
 
@@ -596,28 +600,39 @@ app.post('/settings', requireAdmin, async (req, res) => {
 
 
 // Customer reschedule endpoint (no admin required)
-app.post('/appointments/:id/reschedule', async (req, res) => {
+app.post('/appointments/reschedule', async (req, res) => {
   try {
-    const { id } = req.params;
-    const { date, time, email } = req.body;
+    const { id, date, time, email } = req.body;
 
-    if (!date || !time) {
-      return res.status(400).json({ error: 'Date and time required' });
+    if (!id || !date || !time || !email) {
+      return res.status(400).json({ error: 'Appointment ID, date, time, and email are required' });
     }
 
     requireDate(date);
-    await assertSlotAvailable(date, time, id);
-
-    // Get original appointment
-    const { data: original } = await supabase
+    
+    // Find appointment by ID and verify email
+    const { data: original, error: findError } = await supabase
       .from('appointments')
       .select('*')
       .eq('id', id)
       .single();
 
-    if (!original) {
+    if (findError || !original) {
       return res.status(404).json({ error: 'Appointment not found' });
     }
+
+    // Verify email matches
+    const providedEmail = String(email).trim().toLowerCase();
+    const storedEmail = String(original.email || '').trim().toLowerCase();
+    if (providedEmail !== storedEmail) {
+      return res.status(403).json({ error: 'Email does not match this appointment' });
+    }
+
+    if (original.status === 'cancelled') {
+      return res.status(400).json({ error: 'Cannot reschedule a cancelled appointment' });
+    }
+
+    await assertSlotAvailable(date, time, id);
 
     // Update appointment
     const { data, error } = await supabase
@@ -629,16 +644,22 @@ app.post('/appointments/:id/reschedule', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
+    // Update Google Calendar if event exists
+    if (original.calendar_event_id) {
+      try {
+        await updateCalendarEvent(original.calendar_event_id, data, await loadSettings());
+      } catch (calErr) {
+        console.error('Calendar update failed:', calErr.message);
+      }
+    }
+
     // Send emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
-    // Email to customer
-    const customerEmail = email || original.email;
-    console.log('DEBUG - Reschedule customer email:', customerEmail);
-    if (customerEmail) {
+    if (original.email) {
       await sendNotificationEmail({
-        to: customerEmail,
+        to: original.email,
         subject: `Appointment Rescheduled - ${settings.business_name}`,
         html: `
           <h2>Your appointment has been rescheduled</h2>
@@ -647,12 +668,12 @@ app.post('/appointments/:id/reschedule', async (req, res) => {
           <p><strong>New Date:</strong> ${date}</p>
           <p><strong>New Time:</strong> ${time}</p>
           <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+          <p><strong>Reference:</strong> ${id}</p>
         `,
-        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}.`
+        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}. Reference: ${id}`
       });
     }
 
-    // Email to business
     if (businessEmail) {
       await sendNotificationEmail({
         to: businessEmail,
@@ -664,9 +685,9 @@ app.post('/appointments/:id/reschedule', async (req, res) => {
           <p><strong>New Date:</strong> ${date}</p>
           <p><strong>New Time:</strong> ${time}</p>
           <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
-          <p><strong>Email:</strong> ${original.email || email || 'Not provided'}</p>
+          <p><strong>Reference:</strong> ${id}</p>
         `,
-        text: `Appointment for ${original.name} rescheduled to ${date} at ${time}.`
+        text: `Appointment for ${original.name} rescheduled to ${date} at ${time}. Reference: ${id}`
       });
     }
 
@@ -677,20 +698,34 @@ app.post('/appointments/:id/reschedule', async (req, res) => {
 });
 
 // Customer cancel endpoint (no admin required)
-app.post('/appointments/:id/cancel', async (req, res) => {
+app.post('/appointments/cancel', async (req, res) => {
   try {
-    const { id } = req.params;
-    const { email } = req.body;
+    const { id, email } = req.body;
 
-    // Get original appointment
-    const { data: original } = await supabase
+    if (!id || !email) {
+      return res.status(400).json({ error: 'Appointment ID and email are required' });
+    }
+
+    // Find appointment by ID and verify email
+    const { data: original, error: findError } = await supabase
       .from('appointments')
       .select('*')
       .eq('id', id)
       .single();
 
-    if (!original) {
+    if (findError || !original) {
       return res.status(404).json({ error: 'Appointment not found' });
+    }
+
+    // Verify email matches
+    const providedEmail = String(email).trim().toLowerCase();
+    const storedEmail = String(original.email || '').trim().toLowerCase();
+    if (providedEmail !== storedEmail) {
+      return res.status(403).json({ error: 'Email does not match this appointment' });
+    }
+
+    if (original.status === 'cancelled') {
+      return res.status(400).json({ error: 'Appointment is already cancelled' });
     }
 
     // Update status
@@ -703,16 +738,22 @@ app.post('/appointments/:id/cancel', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
+    // Delete from Google Calendar if event exists
+    if (original.calendar_event_id) {
+      try {
+        await deleteCalendarEvent(original.calendar_event_id);
+      } catch (calErr) {
+        console.error('Calendar delete failed:', calErr.message);
+      }
+    }
+
     // Send emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
-    // Email to customer
-    const customerEmail = email || original.email;
-    console.log('DEBUG - Reschedule customer email:', customerEmail);
-    if (customerEmail) {
+    if (original.email) {
       await sendNotificationEmail({
-        to: customerEmail,
+        to: original.email,
         subject: `Appointment Cancelled - ${settings.business_name}`,
         html: `
           <h2>Your appointment has been cancelled</h2>
@@ -720,13 +761,13 @@ app.post('/appointments/:id/cancel', async (req, res) => {
           <p><strong>Service:</strong> ${original.service}</p>
           <p><strong>Date:</strong> ${original.date}</p>
           <p><strong>Time:</strong> ${original.time}</p>
+          <p><strong>Reference:</strong> ${id}</p>
           <p>If you have questions, please contact us.</p>
         `,
-        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled.`
+        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled. Reference: ${id}`
       });
     }
 
-    // Email to business
     if (businessEmail) {
       await sendNotificationEmail({
         to: businessEmail,
@@ -737,17 +778,14 @@ app.post('/appointments/:id/cancel', async (req, res) => {
           <p><strong>Service:</strong> ${original.service}</p>
           <p><strong>Date:</strong> ${original.date}</p>
           <p><strong>Time:</strong> ${original.time}</p>
+          <p><strong>Reference:</strong> ${id}</p>
         `,
-        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled.`
+        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled. Reference: ${id}`
       });
     }
 
     res.json(data);
   } catch(e) {
-    res.status(500).json({ error: e.message });
+    res.status(e.status || 500).json({ error: e.message });
   }
-});
-
-app.listen(PORT, () => {
-  console.log(`Aria backend running on port ${PORT}`);
 });
