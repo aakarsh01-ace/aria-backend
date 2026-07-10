@@ -843,17 +843,27 @@ app.get('/check-reminders', async (req, res) => {
   }
 
   const now = new Date();
+  
+  // Check wider date range to cover time zone differences
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  
-  const tomorrowStr = tomorrow.toISOString().slice(0, 10);
-  const nowStr = now.toISOString().slice(0, 10);
+  const dayAfter = new Date(now);
+  dayAfter.setDate(dayAfter.getDate() + 2);
+
+  const datesToCheck = [
+    yesterday.toISOString().slice(0, 10),
+    now.toISOString().slice(0, 10),
+    tomorrow.toISOString().slice(0, 10),
+    dayAfter.toISOString().slice(0, 10)
+  ];
 
   try {
     const { data: appointments, error } = await supabase
       .from('appointments')
       .select('*')
-      .in('date', [tomorrowStr, nowStr])
+      .in('date', datesToCheck)
       .eq('status', 'confirmed');
 
     if (error) throw error;
@@ -865,21 +875,26 @@ app.get('/check-reminders', async (req, res) => {
 
     for (const appt of appointments) {
       const reminders = appt.reminders_sent || [];
-      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00`);
+      
+      // Parse appointment time as IST (+05:30)
+      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
 
-      if (hoursUntil <= 24 && hoursUntil > 1 && !reminders.includes('24h')) {
+      // 24-hour reminder (between 23-24 hours)
+      if (hoursUntil <= 24 && hoursUntil > 23 && !reminders.includes('24h')) {
         await sendReminder(appt, '24h');
         reminders.push('24h');
         sent++;
       }
 
-      if (hoursUntil <= 1 && hoursUntil > -0.5 && !reminders.includes('1h')) {
+      // 1-hour reminder (between 0.5-1 hour)
+      if (hoursUntil <= 1 && hoursUntil > 0.5 && !reminders.includes('1h')) {
         await sendReminder(appt, '1h');
         reminders.push('1h');
         sent++;
       }
 
+      // No-show (30 min past)
       if (hoursUntil < -0.5 && !reminders.includes('no-show')) {
         await sendReminder(appt, 'no-show');
         reminders.push('no-show');
