@@ -94,6 +94,14 @@ function requireDate(value) {
   }
 }
 
+function convertTo24h(time12h) {
+  const [time, period] = time12h.split(' ');
+  let [hours, minutes] = time.split(':').map(Number);
+  if (period === 'PM' && hours !== 12) hours += 12;
+  if (period === 'AM' && hours === 12) hours = 0;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
 async function loadSettings() {
   const { data, error } = await supabase
     .from('business_settings')
@@ -277,6 +285,81 @@ async function sendNotificationEmail({ to, subject, html, text }) {
   }
 }
 
+async function sendReminder(appointment, type) {
+  const settings = await loadSettings();
+  const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
+  
+  const templates = {
+    '24h': {
+      subject: `Reminder: Your appointment tomorrow at ${appointment.time}`,
+      html: `
+        <h2>Appointment Reminder</h2>
+        <p>Hi ${appointment.name},</p>
+        <p>This is a friendly reminder about your appointment <strong>tomorrow</strong>:</p>
+        <p><strong>Date:</strong> ${appointment.date}<br>
+        <strong>Time:</strong> ${appointment.time}<br>
+        <strong>Service:</strong> ${appointment.service}<br>
+        <strong>Business:</strong> ${settings.business_name}</p>
+        <p>Reference ID: ${appointment.id}</p>
+        <p>Need to reschedule? Just message us!</p>
+      `
+    },
+    '1h': {
+      subject: `Your appointment is in 1 hour!`,
+      html: `
+        <h2>Appointment Starting Soon</h2>
+        <p>Hi ${appointment.name},</p>
+        <p>Your appointment is <strong>in 1 hour</strong>:</p>
+        <p><strong>Time:</strong> ${appointment.time}<br>
+        <strong>Service:</strong> ${appointment.service}<br>
+        <strong>Business:</strong> ${settings.business_name}</p>
+        <p>Reference ID: ${appointment.id}</p>
+        <p>See you soon!</p>
+      `
+    },
+    'no-show': {
+      subject: `We missed you - ${settings.business_name}`,
+      html: `
+        <h2>We Missed You</h2>
+        <p>Hi ${appointment.name},</p>
+        <p>We noticed you missed your appointment today:</p>
+        <p><strong>Date:</strong> ${appointment.date}<br>
+        <strong>Time:</strong> ${appointment.time}<br>
+        <strong>Service:</strong> ${appointment.service}</p>
+        <p>Would you like to reschedule? Just reply here.</p>
+      `
+    }
+  };
+
+  const template = templates[type];
+  if (!template) return;
+
+  if (appointment.email) {
+    await sendNotificationEmail({
+      to: appointment.email,
+      subject: template.subject,
+      html: template.html,
+      text: template.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+    });
+  }
+
+  if (type === 'no-show' && businessEmail) {
+    await sendNotificationEmail({
+      to: businessEmail,
+      subject: `No-show: ${appointment.name}`,
+      html: `
+        <h2>Customer No-show</h2>
+        <p><strong>Customer:</strong> ${appointment.name}</p>
+        <p><strong>Date:</strong> ${appointment.date}</p>
+        <p><strong>Time:</strong> ${appointment.time}</p>
+        <p><strong>Service:</strong> ${appointment.service}</p>
+        <p><strong>Contact:</strong> ${appointment.email || appointment.phone || 'N/A'}</p>
+      `,
+      text: `No-show: ${appointment.name} for ${appointment.service} on ${appointment.date} at ${appointment.time}`
+    });
+  }
+}
+
 app.get('/ping', (req, res) => {
   res.json({ status: 'ok', message: 'Aria server is running' });
 });
@@ -375,11 +458,9 @@ app.post('/appointments', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    // Send confirmation emails
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
-    // Email to customer
     if (payload.email) {
       await sendNotificationEmail({
         to: payload.email,
@@ -399,7 +480,6 @@ app.post('/appointments', async (req, res) => {
       });
     }
 
-    // Email to business
     if (businessEmail) {
       await sendNotificationEmail({
         to: businessEmail,
@@ -592,7 +672,6 @@ app.post('/settings', requireAdmin, async (req, res) => {
   }
 });
 
-// Customer reschedule endpoint (no admin required)
 app.post('/appointments/reschedule', async (req, res) => {
   try {
     const { id, date, time, email } = req.body;
@@ -677,7 +756,6 @@ app.post('/appointments/reschedule', async (req, res) => {
   }
 });
 
-// Customer cancel endpoint (no admin required)
 app.post('/appointments/cancel', async (req, res) => {
   try {
     const { id, email } = req.body;
@@ -754,6 +832,72 @@ app.post('/appointments/cancel', async (req, res) => {
     res.json(data);
   } catch(e) {
     res.status(e.status || 500).json({ error: e.message });
+  }
+});
+
+// REMINDER ENDPOINT
+app.get('/check-reminders', async (req, res) => {
+  const secret = req.query.secret;
+  if (secret !== process.env.REMINDER_SECRET) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  const now = new Date();
+  const tomorrow = new Date(now);
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  
+  const tomorrowStr = tomorrow.toISOString().slice(0, 10);
+  const nowStr = now.toISOString().slice(0, 10);
+
+  try {
+    const { data: appointments, error } = await supabase
+      .from('appointments')
+      .select('*')
+      .in('date', [tomorrowStr, nowStr])
+      .eq('status', 'confirmed');
+
+    if (error) throw error;
+    if (!appointments || appointments.length === 0) {
+      return res.json({ checked: 0, sent: 0 });
+    }
+
+    let sent = 0;
+
+    for (const appt of appointments) {
+      const reminders = appt.reminders_sent || [];
+      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00`);
+      const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
+
+      if (hoursUntil <= 24 && hoursUntil > 1 && !reminders.includes('24h')) {
+        await sendReminder(appt, '24h');
+        reminders.push('24h');
+        sent++;
+      }
+
+      if (hoursUntil <= 1 && hoursUntil > -0.5 && !reminders.includes('1h')) {
+        await sendReminder(appt, '1h');
+        reminders.push('1h');
+        sent++;
+      }
+
+      if (hoursUntil < -0.5 && !reminders.includes('no-show')) {
+        await sendReminder(appt, 'no-show');
+        reminders.push('no-show');
+        sent++;
+      }
+
+      if (reminders.length > (appt.reminders_sent || []).length) {
+        await supabase
+          .from('appointments')
+          .update({ reminders_sent: reminders })
+          .eq('id', appt.id);
+      }
+    }
+
+    res.json({ checked: appointments.length, sent });
+  } catch(e) {
+    console.error('Reminder check failed:', e.message);
+    res.status(500).json({ error: e.message });
   }
 });
 
