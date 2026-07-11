@@ -413,7 +413,10 @@ async function sendReminder(appointment, type) {
   const template = templates[type];
   if (!template) return;
 
+  console.log(`[SEND REMINDER] type=${type} to=${appointment.email || 'NO EMAIL'} business=${businessEmail || 'NONE'}`);
+
   if (appointment.email) {
+    console.log(`  → Sending ${type} reminder to customer: ${appointment.email}`);
     await sendNotificationEmail({
       to: appointment.email,
       subject: template.subject,
@@ -423,6 +426,7 @@ async function sendReminder(appointment, type) {
   }
 
   if (type === 'no-show' && businessEmail) {
+    console.log(`  → Sending no-show alert to business: ${businessEmail}`);
     await sendNotificationEmail({
       to: businessEmail,
       subject: `No-show: ${appointment.name}`,
@@ -962,9 +966,14 @@ app.get('/check-reminders', async (req, res) => {
     let skipped = 0;
 
     for (const appt of appointments) {
-      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
+      // Parse appointment time in IST (the business timezone)
+      
+      // Parse appointment as UTC to match server time (both UTC)
+      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00Z`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
       const hoursSince = -hoursUntil;
+
+      console.log(`[REMINDER CHECK] ${appt.name} | ${appt.date} ${appt.time} | apptUTC: ${apptDateTime.toISOString()} | nowUTC: ${now.toISOString()} | hoursUntil: ${hoursUntil.toFixed(2)} | email: ${appt.email || 'NONE'} | reminders_sent: ${JSON.stringify(appt.reminders_sent)}`);
 
       // Determine which reminder type should fire (if any)
       let reminderType = null;
@@ -977,7 +986,11 @@ app.get('/check-reminders', async (req, res) => {
         reminderType = 'no-show';
       }
 
-      if (!reminderType) continue;
+      if (!reminderType) {
+        console.log(`  → No reminder window matched`);
+        continue;
+      }
+      console.log(`  → Should send: ${reminderType}`);
 
       // ── ATOMIC CHECK-AND-SET ──
       // Step 1: Re-fetch the appointment to get latest reminders_sent
