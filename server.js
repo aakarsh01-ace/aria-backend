@@ -102,6 +102,16 @@ function convertTo24h(time12h) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
+// ── NEW: Check if a date is a working day ──
+function isWorkingDay(settings, dateStr) {
+  const dayOfWeek = new Date(dateStr + 'T00:00:00').getDay();
+  const workingDays = String(settings.working_days || '1,2,3,4,5,6')
+    .split(',')
+    .map(s => parseInt(s.trim(), 10))
+    .filter(n => !isNaN(n));
+  return workingDays.includes(dayOfWeek);
+}
+
 async function loadSettings() {
   const { data, error } = await supabase
     .from('business_settings')
@@ -131,12 +141,22 @@ async function publicAvailability(date) {
   return availabilityForDate(settings, date);
 }
 
+// ── UPDATED: Respect working_days ──
 async function availabilityForDate(settings, date) {
+  if (!isWorkingDay(settings, date)) {
+    return {
+      date,
+      is_working_day: false,
+      slots: []
+    };
+  }
+
   const slots = getSlots(settings);
   const bookedTimes = await loadBookedTimes(date);
 
   return {
     date,
+    is_working_day: true,
     slots: slots.map(time => ({
       time,
       available: !bookedTimes.has(time)
@@ -210,7 +230,14 @@ function cleanReply(reply) {
     .trim();
 }
 
+// ── UPDATED: Include working days in system prompt ──
 function buildSystemPrompt(settings, availabilityText) {
+  const workingDays = String(settings.working_days || '1,2,3,4,5,6')
+    .split(',')
+    .map(s => ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'][parseInt(s.trim(),10)])
+    .filter(Boolean)
+    .join(', ');
+
   return `You are Aria, an AI receptionist for ${settings.business_name}.
 
 BUSINESS INFO:
@@ -219,6 +246,7 @@ BUSINESS INFO:
 - Hours: ${settings.hours}
 - Location: ${settings.location}
 - Slot duration: ${settings.slot_duration} minutes
+- Working days: ${workingDays}
 
 AVAILABILITY:
 ${availabilityText}
@@ -227,6 +255,7 @@ BOOKING FLOW:
 - Collect full name, preferred date, preferred time, service type, email, and phone.
 - Email is MANDATORY. Always ask for it if not provided. Phone is optional.
 - Only offer slots marked available.
+- Only book on working days (${workingDays}). If someone asks for a non-working day, politely decline and suggest the next available working day.
 - Once all booking details are confirmed, output EXACTLY at the end:
 BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","email":"customer@email.com","phone":"optional-phone"}
 - IMPORTANT: The email field MUST be present in the BOOK JSON. Never omit it.
@@ -236,7 +265,7 @@ RESCHEDULING FLOW:
   1. Their appointment reference ID (shown after booking)
   2. Their email address (for verification)
 - Verify the ID and email match a confirmed booking.
-- Ask for new preferred date and time.
+- Ask for new preferred date and time. Ensure it's a working day.
 - Check availability and confirm.
 - Output EXACTLY at the end:
 RESCHEDULE:{"id":"appointment-id","date":"YYYY-MM-DD","time":"H:MM AM/PM","email":"customer-email"}
@@ -258,19 +287,20 @@ PRIVACY RULES:
 }
 
 async function sendNotificationEmail({ to, subject, html, text }) {
+  const fromEmail = process.env.SENDGRID_FROM_EMAIL || 'receptionistaria@gmail.com';
   console.log('=== EMAIL ATTEMPT ===');
   console.log('To:', to);
   console.log('Subject:', subject);
-  
+
   try {
     const msg = {
       to,
-      from: 'Aria AI Receptionist <receptionistaria@gmail.com>',
+      from: `Aria AI Receptionist <${fromEmail}>`,
       subject,
       html,
       text
     };
-    
+
     const [response] = await sgMail.send(msg);
     console.log('✅ EMAIL SENT to:', to, '| Status:', response.statusCode);
     return { id: 'sendgrid-' + Date.now() };
@@ -288,7 +318,7 @@ async function sendNotificationEmail({ to, subject, html, text }) {
 async function sendReminder(appointment, type) {
   const settings = await loadSettings();
   const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
-  
+
   const templates = {
     '24h': {
       subject: `Reminder: Your appointment tomorrow at ${appointment.time}`,
@@ -448,6 +478,15 @@ app.post('/appointments', async (req, res) => {
     console.log('Email:', payload.email);
     console.log('Phone:', payload.phone);
     console.log('Has email?', !!payload.email);
+
+    // ── NEW: Validate working day before booking ──
+    const settings = await loadSettings();
+    if (!isWorkingDay(settings, payload.date)) {
+      const err = new Error('This business is closed on that day. Please choose a working day.');
+      err.status = 400;
+      throw err;
+    }
+
     await assertSlotAvailable(payload.date, payload.time);
 
     const { data, error } = await supabase
@@ -458,7 +497,6 @@ app.post('/appointments', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     if (payload.email) {
@@ -681,7 +719,7 @@ app.post('/appointments/reschedule', async (req, res) => {
     }
 
     requireDate(date);
-    
+
     const { data: original, error: findError } = await supabase
       .from('appointments')
       .select('*')
@@ -702,6 +740,12 @@ app.post('/appointments/reschedule', async (req, res) => {
       return res.status(400).json({ error: 'Cannot reschedule a cancelled appointment' });
     }
 
+    // ── NEW: Validate working day for reschedule ──
+    const settings = await loadSettings();
+    if (!isWorkingDay(settings, date)) {
+      return res.status(400).json({ error: 'This business is closed on that day. Please choose a working day.' });
+    }
+
     await assertSlotAvailable(date, time, id);
 
     const { data, error } = await supabase
@@ -713,7 +757,6 @@ app.post('/appointments/reschedule', async (req, res) => {
 
     if (error) return res.status(500).json({ error: error.message });
 
-    const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     if (original.email) {
@@ -835,7 +878,6 @@ app.post('/appointments/cancel', async (req, res) => {
   }
 });
 
-// REMINDER ENDPOINT
 app.get('/check-reminders', async (req, res) => {
   const secret = req.query.secret;
   if (secret !== process.env.REMINDER_SECRET) {
@@ -843,8 +885,7 @@ app.get('/check-reminders', async (req, res) => {
   }
 
   const now = new Date();
-  
-  // Check wider date range to cover time zone differences
+
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
@@ -875,26 +916,22 @@ app.get('/check-reminders', async (req, res) => {
 
     for (const appt of appointments) {
       const reminders = appt.reminders_sent || [];
-      
-      // Parse appointment time as IST (+05:30)
+
       const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
 
-      // 24-hour reminder (between 23-24 hours)
       if (hoursUntil <= 24 && hoursUntil > 23 && !reminders.includes('24h')) {
         await sendReminder(appt, '24h');
         reminders.push('24h');
         sent++;
       }
 
-      // 1-hour reminder (between 0.5-1 hour)
       if (hoursUntil <= 1 && hoursUntil > 0.5 && !reminders.includes('1h')) {
         await sendReminder(appt, '1h');
         reminders.push('1h');
         sent++;
       }
 
-      // No-show (30 min past)
       if (hoursUntil < -0.5 && !reminders.includes('no-show')) {
         await sendReminder(appt, 'no-show');
         reminders.push('no-show');
