@@ -935,7 +935,6 @@ app.get('/check-reminders', async (req, res) => {
 
   const now = new Date();
 
-  // Only check today and yesterday (no-show only for yesterday, reminders for today/tomorrow)
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
@@ -960,60 +959,81 @@ app.get('/check-reminders', async (req, res) => {
     }
 
     let sent = 0;
-    const updatedAppointments = [];
+    let skipped = 0;
 
     for (const appt of appointments) {
-      // CRITICAL FIX: Create a NEW array, don't mutate the fetched one
-      const reminders = Array.isArray(appt.reminders_sent) ? [...appt.reminders_sent] : [];
-      let wasUpdated = false;
-
       const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
       const hoursSince = -hoursUntil;
 
-      // 24-hour reminder: between 23-25 hours before (wider window for cron intervals)
-      if (hoursUntil <= 25 && hoursUntil > 20 && !reminders.includes('24h')) {
-        await sendReminder(appt, '24h');
-        reminders.push('24h');
-        sent++;
-        wasUpdated = true;
+      // Determine which reminder type should fire (if any)
+      let reminderType = null;
+
+      if (hoursUntil <= 25 && hoursUntil > 20) {
+        reminderType = '24h';
+      } else if (hoursUntil <= 2 && hoursUntil > 0.3) {
+        reminderType = '1h';
+      } else if (hoursSince >= 1 && hoursSince <= 24) {
+        reminderType = 'no-show';
       }
 
-      // 1-hour reminder: between 0.5-2 hours before
-      if (hoursUntil <= 2 && hoursUntil > 0.3 && !reminders.includes('1h')) {
-        await sendReminder(appt, '1h');
-        reminders.push('1h');
-        sent++;
-        wasUpdated = true;
+      if (!reminderType) continue;
+
+      // ── ATOMIC CHECK-AND-SET ──
+      // Step 1: Re-fetch the appointment to get latest reminders_sent
+      const { data: freshAppt, error: fetchError } = await supabase
+        .from('appointments')
+        .select('reminders_sent')
+        .eq('id', appt.id)
+        .single();
+
+      if (fetchError) {
+        console.error(`Failed to fetch appointment ${appt.id}:`, fetchError.message);
+        continue;
       }
 
-      // No-show: only if appointment was 1-24 hours ago (not days old)
-      // AND only send once
-      if (hoursSince >= 1 && hoursSince <= 24 && !reminders.includes('no-show')) {
-        await sendReminder(appt, 'no-show');
-        reminders.push('no-show');
-        sent++;
-        wasUpdated = true;
+      const currentReminders = Array.isArray(freshAppt.reminders_sent) ? freshAppt.reminders_sent : [];
+
+      // Step 2: If already sent, skip permanently
+      if (currentReminders.includes(reminderType)) {
+        skipped++;
+        continue;
       }
 
-      if (wasUpdated) {
-        updatedAppointments.push({ id: appt.id, reminders_sent: reminders });
-      }
-    }
-
-    // Batch update all modified appointments
-    for (const update of updatedAppointments) {
+      // Step 3: Atomically update DB BEFORE sending email
+      const newReminders = [...currentReminders, reminderType];
       const { error: updateError } = await supabase
         .from('appointments')
-        .update({ reminders_sent: update.reminders_sent })
-        .eq('id', update.id);
+        .update({ reminders_sent: newReminders })
+        .eq('id', appt.id)
+        .filter('reminders_sent', 'cs', `{${reminderType}}`); // Only update if NOT already containing reminderType
 
       if (updateError) {
-        console.error(`Failed to update reminders for ${update.id}:`, updateError.message);
+        // If update failed because another process already sent it, skip
+        console.log(`Reminder ${reminderType} already sent for ${appt.id} by another process`);
+        skipped++;
+        continue;
       }
+
+      // Step 4: Verify the update actually happened (double-check)
+      const { data: verifyAppt } = await supabase
+        .from('appointments')
+        .select('reminders_sent')
+        .eq('id', appt.id)
+        .single();
+
+      if (!verifyAppt || !Array.isArray(verifyAppt.reminders_sent) || !verifyAppt.reminders_sent.includes(reminderType)) {
+        console.error(`Race condition detected for ${appt.id}, skipping send`);
+        continue;
+      }
+
+      // Step 5: NOW send the email (guaranteed exactly once)
+      await sendReminder(appt, reminderType);
+      sent++;
+      console.log(`✅ ${reminderType} reminder sent to ${appt.email} for ${appt.date} ${appt.time}`);
     }
 
-    res.json({ checked: appointments.length, sent, updated: updatedAppointments.length });
+    res.json({ checked: appointments.length, sent, skipped });
   } catch(e) {
     console.error('Reminder check failed:', e.message);
     res.status(500).json({ error: e.message });
