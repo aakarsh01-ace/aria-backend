@@ -328,10 +328,20 @@ CANCELLATION FLOW:
 - Output EXACTLY at the end:
 CANCEL:{"id":"appointment-id","email":"customer-email"}
 
+CHECK-IN AWARENESS:
+- Customers can check in via the link in their confirmation email or by telling you "I have arrived".
+- When a customer checks in, their status changes from "confirmed" to "checked-in".
+- If the business owner asks "Who is here today?" or "Who has checked in?", you can tell them:
+  - Names and services of checked-in customers
+  - Names of confirmed but not yet checked-in customers
+  - Do NOT share contact details (email, phone) or reference IDs
+- No-show emails are only sent to customers who are still "confirmed" (not checked-in) after their appointment time.
+
 PRIVACY RULES:
-- Never disclose customer names, phone numbers, emails, appointment IDs, or appointment details.
+- Never disclose customer phone numbers, emails, or appointment reference IDs to unauthorized users.
 - If someone asks about an existing booking, ask them to contact the business or use a verified admin channel.
 - You may say whether a time slot is available or unavailable, but not who booked it.
+- You may share customer names and service types with the business owner when asked about today's attendance.
 - Be warm, concise, and professional.`;
 }
 
@@ -553,6 +563,7 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
 
     if (payload.email) {
+      const checkInUrl = `${process.env.FRONTEND_URL || 'https://aria-frontend.onrender.com'}?checkin=true&id=${data.id}&email=${encodeURIComponent(payload.email)}`;
       await sendNotificationEmail({
         to: payload.email,
         subject: `Appointment Confirmed - ${settings.business_name}`,
@@ -565,9 +576,15 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
           <p><strong>Name:</strong> ${payload.name}</p>
           ${payload.phone ? `<p><strong>Phone:</strong> ${payload.phone}</p>` : ''}
           <p><strong>Reference ID:</strong> ${data.id}</p>
-          <p>Save this reference ID for rescheduling or cancellation.</p>
+          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+          <p><strong>📍 When you arrive:</strong></p>
+          <p>Click the button below to check in and let us know you've arrived:</p>
+          <p><a href="${checkInUrl}" style="display:inline-block;padding:12px 24px;background:#6e5df4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">✅ Check In</a></p>
+          <p style="font-size:12px;color:#888">Or copy this link: ${checkInUrl}</p>
+          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+          <p style="font-size:12px;color:#888">Save this reference ID for rescheduling or cancellation.</p>
         `,
-        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}`
+        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}. Check in when you arrive: ${checkInUrl}`
       });
     }
 
@@ -955,7 +972,7 @@ app.get('/check-reminders', async (req, res) => {
       .from('appointments')
       .select('*')
       .in('date', datesToCheck)
-      .eq('status', 'confirmed');
+      .in('status', ['confirmed', 'checked-in']);
 
     if (error) throw error;
     if (!appointments || appointments.length === 0) {
@@ -1053,6 +1070,73 @@ app.get('/check-reminders', async (req, res) => {
   }
 });
 
+
+
+// ── CUSTOMER CHECK-IN ──
+app.post('/check-in', async (req, res) => {
+  try {
+    const { id, email } = req.body;
+
+    if (!id || !email) {
+      return res.status(400).json({ error: 'Appointment ID and email are required' });
+    }
+
+    const { data: appt, error: findError } = await supabase
+      .from('appointments')
+      .select('*')
+      .eq('id', id)
+      .single();
+
+    if (findError || !appt) {
+      return res.status(404).json({ error: 'Appointment not found' });
+    }
+
+    const providedEmail = String(email).trim().toLowerCase();
+    const storedEmail = String(appt.email || '').trim().toLowerCase();
+    if (providedEmail !== storedEmail) {
+      return res.status(403).json({ error: 'Email does not match this appointment' });
+    }
+
+    if (appt.status === 'cancelled') {
+      return res.status(400).json({ error: 'This appointment has been cancelled' });
+    }
+
+    if (appt.status === 'checked-in') {
+      return res.status(200).json({ message: 'Already checked in', appointment: appt });
+    }
+
+    const { data, error } = await supabase
+      .from('appointments')
+      .update({ status: 'checked-in', updated_at: new Date().toISOString() })
+      .eq('id', id)
+      .select()
+      .single();
+
+    if (error) return res.status(500).json({ error: error.message });
+
+    res.json({ message: 'Checked in successfully', appointment: data });
+  } catch(e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ── TODAY'S APPOINTMENTS (for Aria to know who checked in) ──
+app.get('/today', async (req, res) => {
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const { data, error } = await supabase
+      .from('appointments')
+      .select('id, name, service, date, time, status, created_at')
+      .eq('date', today)
+      .in('status', ['confirmed', 'checked-in'])
+      .order('time', { ascending: true });
+
+    if (error) throw error;
+    res.json({ date: today, appointments: data || [] });
+  } catch(e) {
+    res.status(500).json({ error: e.message });
+  }
+});
 
 // ── MONTHLY BOOKING SUMMARY (for calendar day indicators) ──
 app.get('/monthly-bookings', async (req, res) => {
