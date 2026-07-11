@@ -935,18 +935,16 @@ app.get('/check-reminders', async (req, res) => {
 
   const now = new Date();
 
+  // Only check today and yesterday (no-show only for yesterday, reminders for today/tomorrow)
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
   tomorrow.setDate(tomorrow.getDate() + 1);
-  const dayAfter = new Date(now);
-  dayAfter.setDate(dayAfter.getDate() + 2);
 
   const datesToCheck = [
     yesterday.toISOString().slice(0, 10),
     now.toISOString().slice(0, 10),
-    tomorrow.toISOString().slice(0, 10),
-    dayAfter.toISOString().slice(0, 10)
+    tomorrow.toISOString().slice(0, 10)
   ];
 
   try {
@@ -962,40 +960,60 @@ app.get('/check-reminders', async (req, res) => {
     }
 
     let sent = 0;
+    const updatedAppointments = [];
 
     for (const appt of appointments) {
-      const reminders = appt.reminders_sent || [];
+      // CRITICAL FIX: Create a NEW array, don't mutate the fetched one
+      const reminders = Array.isArray(appt.reminders_sent) ? [...appt.reminders_sent] : [];
+      let wasUpdated = false;
 
       const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
+      const hoursSince = -hoursUntil;
 
-      if (hoursUntil <= 24 && hoursUntil > 23 && !reminders.includes('24h')) {
+      // 24-hour reminder: between 23-25 hours before (wider window for cron intervals)
+      if (hoursUntil <= 25 && hoursUntil > 20 && !reminders.includes('24h')) {
         await sendReminder(appt, '24h');
         reminders.push('24h');
         sent++;
+        wasUpdated = true;
       }
 
-      if (hoursUntil <= 1 && hoursUntil > 0.5 && !reminders.includes('1h')) {
+      // 1-hour reminder: between 0.5-2 hours before
+      if (hoursUntil <= 2 && hoursUntil > 0.3 && !reminders.includes('1h')) {
         await sendReminder(appt, '1h');
         reminders.push('1h');
         sent++;
+        wasUpdated = true;
       }
 
-      if (hoursUntil < -0.5 && !reminders.includes('no-show')) {
+      // No-show: only if appointment was 1-24 hours ago (not days old)
+      // AND only send once
+      if (hoursSince >= 1 && hoursSince <= 24 && !reminders.includes('no-show')) {
         await sendReminder(appt, 'no-show');
         reminders.push('no-show');
         sent++;
+        wasUpdated = true;
       }
 
-      if (reminders.length > (appt.reminders_sent || []).length) {
-        await supabase
-          .from('appointments')
-          .update({ reminders_sent: reminders })
-          .eq('id', appt.id);
+      if (wasUpdated) {
+        updatedAppointments.push({ id: appt.id, reminders_sent: reminders });
       }
     }
 
-    res.json({ checked: appointments.length, sent });
+    // Batch update all modified appointments
+    for (const update of updatedAppointments) {
+      const { error: updateError } = await supabase
+        .from('appointments')
+        .update({ reminders_sent: update.reminders_sent })
+        .eq('id', update.id);
+
+      if (updateError) {
+        console.error(`Failed to update reminders for ${update.id}:`, updateError.message);
+      }
+    }
+
+    res.json({ checked: appointments.length, sent, updated: updatedAppointments.length });
   } catch(e) {
     console.error('Reminder check failed:', e.message);
     res.status(500).json({ error: e.message });
