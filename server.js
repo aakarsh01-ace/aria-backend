@@ -10,6 +10,55 @@ sgMail.setApiKey(process.env.SENDGRID_API_KEY);
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// ── RATE LIMITER ──
+const rateLimitStore = new Map();
+
+function rateLimit({ windowMs, maxRequests, keyGenerator = (req) => req.ip || req.connection.remoteAddress }) {
+  return (req, res, next) => {
+    const key = keyGenerator(req);
+    const now = Date.now();
+
+    if (!rateLimitStore.has(key)) {
+      rateLimitStore.set(key, { count: 1, resetTime: now + windowMs });
+      return next();
+    }
+
+    const record = rateLimitStore.get(key);
+
+    // Reset if window expired
+    if (now > record.resetTime) {
+      record.count = 1;
+      record.resetTime = now + windowMs;
+      return next();
+    }
+
+    // Check limit
+    if (record.count >= maxRequests) {
+      const retryAfter = Math.ceil((record.resetTime - now) / 1000);
+      res.setHeader('Retry-After', retryAfter);
+      return res.status(429).json({ 
+        error: 'Too many requests. Please try again later.',
+        retryAfter 
+      });
+    }
+
+    record.count++;
+    next();
+  };
+}
+
+// Clean up expired entries every 10 minutes
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, record] of rateLimitStore.entries()) {
+    if (now > record.resetTime) {
+      rateLimitStore.delete(key);
+    }
+  }
+}, 600000);
+
+
+
 for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY']) {
   if (!process.env[key]) {
     throw new Error(`Missing required environment variable: ${key}`);
@@ -410,7 +459,7 @@ app.get('/availability', async (req, res) => {
   }
 });
 
-app.post('/chat', async (req, res) => {
+app.post('/chat', rateLimit({ windowMs: 60000, maxRequests: 20 }), async (req, res) => {
   try {
     const { message, history } = req.body;
     if (!message) return res.status(400).json({ error: 'Message is required' });
@@ -471,7 +520,7 @@ app.post('/chat', async (req, res) => {
   }
 });
 
-app.post('/appointments', async (req, res) => {
+app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
   try {
     const payload = cleanAppointmentPayload(req.body);
     console.log('=== BOOKING PAYLOAD ===');
@@ -710,7 +759,7 @@ app.post('/settings', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/appointments/reschedule', async (req, res) => {
+app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
   try {
     const { id, date, time, email } = req.body;
 
@@ -799,7 +848,7 @@ app.post('/appointments/reschedule', async (req, res) => {
   }
 });
 
-app.post('/appointments/cancel', async (req, res) => {
+app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
   try {
     const { id, email } = req.body;
 
@@ -949,6 +998,49 @@ app.get('/check-reminders', async (req, res) => {
     res.json({ checked: appointments.length, sent });
   } catch(e) {
     console.error('Reminder check failed:', e.message);
+    res.status(500).json({ error: e.message });
+  }
+});
+
+
+// ── MONTHLY BOOKING SUMMARY (for calendar day indicators) ──
+app.get('/monthly-bookings', async (req, res) => {
+  try {
+    const { year, month } = req.query;
+    if (!year || !month) {
+      return res.status(400).json({ error: 'year and month are required' });
+    }
+
+    const y = parseInt(year, 10);
+    const m = parseInt(month, 10);
+    if (isNaN(y) || isNaN(m) || m < 1 || m > 12) {
+      return res.status(400).json({ error: 'Invalid year or month' });
+    }
+
+    const startDate = `${y}-${String(m).padStart(2, '0')}-01`;
+    const endDate = `${y}-${String(m).padStart(2, '0')}-${new Date(y, m, 0).getDate()}`;
+
+    const { data, error } = await supabase
+      .from('appointments')
+      .select('date')
+      .gte('date', startDate)
+      .lte('date', endDate)
+      .neq('status', 'cancelled');
+
+    if (error) throw error;
+
+    // Return unique dates with booking counts
+    const dateMap = {};
+    (data || []).forEach(row => {
+      dateMap[row.date] = (dateMap[row.date] || 0) + 1;
+    });
+
+    res.json({
+      year: y,
+      month: m,
+      bookings: dateMap
+    });
+  } catch(e) {
     res.status(500).json({ error: e.message });
   }
 });
