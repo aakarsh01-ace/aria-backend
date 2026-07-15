@@ -1076,8 +1076,10 @@ app.get('/check-reminders', async (req, res) => {
 app.post('/check-in', async (req, res) => {
   try {
     const { id, email } = req.body;
+    console.log('[CHECK-IN API] Received:', { id, email });
 
     if (!id || !email) {
+      console.log('[CHECK-IN API] Missing id or email');
       return res.status(400).json({ error: 'Appointment ID and email are required' });
     }
 
@@ -1087,7 +1089,10 @@ app.post('/check-in', async (req, res) => {
       .eq('id', id)
       .single();
 
+    console.log('[CHECK-IN API] Supabase result:', { findError: findError?.message, apptFound: !!appt, apptId: appt?.id, apptEmail: appt?.email, apptStatus: appt?.status });
+
     if (findError || !appt) {
+      console.log('[CHECK-IN API] Appointment not found for id:', id);
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
