@@ -25,14 +25,12 @@ function rateLimit({ windowMs, maxRequests, keyGenerator = (req) => req.ip || re
 
     const record = rateLimitStore.get(key);
 
-    // Reset if window expired
     if (now > record.resetTime) {
       record.count = 1;
       record.resetTime = now + windowMs;
       return next();
     }
 
-    // Check limit
     if (record.count >= maxRequests) {
       const retryAfter = Math.ceil((record.resetTime - now) / 1000);
       res.setHeader('Retry-After', retryAfter);
@@ -47,7 +45,6 @@ function rateLimit({ windowMs, maxRequests, keyGenerator = (req) => req.ip || re
   };
 }
 
-// Clean up expired entries every 10 minutes
 setInterval(() => {
   const now = Date.now();
   for (const [key, record] of rateLimitStore.entries()) {
@@ -56,8 +53,6 @@ setInterval(() => {
     }
   }
 }, 600000);
-
-
 
 for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY']) {
   if (!process.env[key]) {
@@ -151,7 +146,26 @@ function convertTo24h(time12h) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
-// ── NEW: Check if a date is a working day ──
+// ── NEW: Build Google Calendar "Add to Calendar" link ──
+function buildGoogleCalendarLink(appointment, settings) {
+  const date = appointment.date;
+  const time24 = convertTo24h(appointment.time);
+  const duration = Number(settings.slot_duration || 60);
+  
+  // Parse as IST (+05:30) since Ratan Vastralaya is in Barabanki, UP
+  const start = new Date(`${date}T${time24}:00+05:30`);
+  const end = new Date(start.getTime() + duration * 60000);
+  
+  const fmt = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z/, 'Z');
+  
+  const text = encodeURIComponent(`Appointment - ${settings.business_name}`);
+  const dates = `${fmt(start)}/${fmt(end)}`;
+  const details = encodeURIComponent(`Service: ${appointment.service}\nName: ${appointment.name}\nReference: ${appointment.id}`);
+  const location = encodeURIComponent(settings.location || '');
+  
+  return `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${text}&dates=${dates}&details=${details}&location=${location}`;
+}
+
 function isWorkingDay(settings, dateStr) {
   const dayOfWeek = new Date(dateStr + 'T00:00:00').getDay();
   const workingDays = String(settings.working_days || '1,2,3,4,5,6')
@@ -190,7 +204,6 @@ async function publicAvailability(date) {
   return availabilityForDate(settings, date);
 }
 
-// ── UPDATED: Respect working_days ──
 async function availabilityForDate(settings, date) {
   if (!isWorkingDay(settings, date)) {
     return {
@@ -279,7 +292,6 @@ function cleanReply(reply) {
     .trim();
 }
 
-// ── UPDATED: Include working days in system prompt ──
 function buildSystemPrompt(settings, availabilityText) {
   const workingDays = String(settings.working_days || '1,2,3,4,5,6')
     .split(',')
@@ -542,7 +554,6 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
     console.log('Phone:', payload.phone);
     console.log('Has email?', !!payload.email);
 
-    // ── NEW: Validate working day before booking ──
     const settings = await loadSettings();
     if (!isWorkingDay(settings, payload.date)) {
       const err = new Error('This business is closed on that day. Please choose a working day.');
@@ -564,6 +575,8 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
 
     if (payload.email) {
       const checkInUrl = `${process.env.FRONTEND_URL || 'https://aria-frontend.onrender.com'}?checkin=true&id=${data.id}&email=${encodeURIComponent(payload.email)}`;
+      const calendarUrl = buildGoogleCalendarLink(data, settings);
+      
       await sendNotificationEmail({
         to: payload.email,
         subject: `Appointment Confirmed - ${settings.business_name}`,
@@ -582,9 +595,13 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
           <p><a href="${checkInUrl}" style="display:inline-block;padding:12px 24px;background:#6e5df4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">✅ Check In</a></p>
           <p style="font-size:12px;color:#888">Or copy this link: ${checkInUrl}</p>
           <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+          <p><strong>📅 Save to your calendar:</strong></p>
+          <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
+          <p style="font-size:12px;color:#888">Click to add this appointment to your personal Google Calendar.</p>
+          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
           <p style="font-size:12px;color:#888">Save this reference ID for rescheduling or cancellation.</p>
         `,
-        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}. Check in when you arrive: ${checkInUrl}`
+        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}. Check in when you arrive: ${checkInUrl} | Add to Google Calendar: ${calendarUrl}`
       });
     }
 
@@ -655,6 +672,7 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
 
     const settings = await loadSettings();
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
+    const calendarUrl = buildGoogleCalendarLink(data, settings);
 
     if (original.email) {
       await sendNotificationEmail({
@@ -667,8 +685,11 @@ app.patch('/appointments/:id', requireAdmin, async (req, res) => {
           <p><strong>New Date:</strong> ${payload.date}</p>
           <p><strong>New Time:</strong> ${payload.time}</p>
           <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
+          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+          <p><strong>📅 Updated calendar entry:</strong></p>
+          <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
         `,
-        text: `Your appointment with ${settings.business_name} has been rescheduled to ${payload.date} at ${payload.time}.`
+        text: `Your appointment with ${settings.business_name} has been rescheduled to ${payload.date} at ${payload.time}. Add to calendar: ${calendarUrl}`
       });
     }
 
@@ -810,7 +831,6 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
       return res.status(400).json({ error: 'Cannot reschedule a cancelled appointment' });
     }
 
-    // ── NEW: Validate working day for reschedule ──
     const settings = await loadSettings();
     if (!isWorkingDay(settings, date)) {
       return res.status(400).json({ error: 'This business is closed on that day. Please choose a working day.' });
@@ -828,6 +848,7 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
     if (error) return res.status(500).json({ error: error.message });
 
     const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
+    const calendarUrl = buildGoogleCalendarLink(data, settings);
 
     if (original.email) {
       await sendNotificationEmail({
@@ -841,8 +862,11 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
           <p><strong>New Time:</strong> ${time}</p>
           <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
           <p><strong>Reference:</strong> ${id}</p>
+          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
+          <p><strong>📅 Updated calendar entry:</strong></p>
+          <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
         `,
-        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}. Reference: ${id}`
+        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}. Reference: ${id} | Add to calendar: ${calendarUrl}`
       });
     }
 
@@ -983,16 +1007,12 @@ app.get('/check-reminders', async (req, res) => {
     let skipped = 0;
 
     for (const appt of appointments) {
-      // Parse appointment time in IST (the business timezone)
-      
-      // Parse appointment as UTC to match server time (both UTC)
       const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00Z`);
       const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
       const hoursSince = -hoursUntil;
 
       console.log(`[REMINDER CHECK] ${appt.name} | ${appt.date} ${appt.time} | apptUTC: ${apptDateTime.toISOString()} | nowUTC: ${now.toISOString()} | hoursUntil: ${hoursUntil.toFixed(2)} | email: ${appt.email || 'NONE'} | reminders_sent: ${JSON.stringify(appt.reminders_sent)}`);
 
-      // Determine which reminder type should fire (if any)
       let reminderType = null;
 
       if (hoursUntil <= 25 && hoursUntil > 20) {
@@ -1009,8 +1029,6 @@ app.get('/check-reminders', async (req, res) => {
       }
       console.log(`  → Should send: ${reminderType}`);
 
-      // ── ATOMIC CHECK-AND-SET ──
-      // Step 1: Re-fetch the appointment to get latest reminders_sent
       const { data: freshAppt, error: fetchError } = await supabase
         .from('appointments')
         .select('reminders_sent')
@@ -1024,28 +1042,24 @@ app.get('/check-reminders', async (req, res) => {
 
       const currentReminders = Array.isArray(freshAppt.reminders_sent) ? freshAppt.reminders_sent : [];
 
-      // Step 2: If already sent, skip permanently
       if (currentReminders.includes(reminderType)) {
         skipped++;
         continue;
       }
 
-      // Step 3: Atomically update DB BEFORE sending email
       const newReminders = [...currentReminders, reminderType];
       const { error: updateError } = await supabase
         .from('appointments')
         .update({ reminders_sent: newReminders })
         .eq('id', appt.id)
-        .filter('reminders_sent', 'cs', `{${reminderType}}`); // Only update if NOT already containing reminderType
+        .filter('reminders_sent', 'cs', `{${reminderType}}`);
 
       if (updateError) {
-        // If update failed because another process already sent it, skip
         console.log(`Reminder ${reminderType} already sent for ${appt.id} by another process`);
         skipped++;
         continue;
       }
 
-      // Step 4: Verify the update actually happened (double-check)
       const { data: verifyAppt } = await supabase
         .from('appointments')
         .select('reminders_sent')
@@ -1057,7 +1071,6 @@ app.get('/check-reminders', async (req, res) => {
         continue;
       }
 
-      // Step 5: NOW send the email (guaranteed exactly once)
       await sendReminder(appt, reminderType);
       sent++;
       console.log(`✅ ${reminderType} reminder sent to ${appt.email} for ${appt.date} ${appt.time}`);
@@ -1070,9 +1083,6 @@ app.get('/check-reminders', async (req, res) => {
   }
 });
 
-
-
-// ── CUSTOMER CHECK-IN ──
 app.post('/check-in', async (req, res) => {
   try {
     const { id, email } = req.body;
@@ -1125,7 +1135,6 @@ app.post('/check-in', async (req, res) => {
   }
 });
 
-// ── TODAY'S APPOINTMENTS (for Aria to know who checked in) ──
 app.get('/today', async (req, res) => {
   try {
     const today = new Date().toISOString().slice(0, 10);
@@ -1143,7 +1152,6 @@ app.get('/today', async (req, res) => {
   }
 });
 
-// ── MONTHLY BOOKING SUMMARY (for calendar day indicators) ──
 app.get('/monthly-bookings', async (req, res) => {
   try {
     const { year, month } = req.query;
@@ -1169,7 +1177,6 @@ app.get('/monthly-bookings', async (req, res) => {
 
     if (error) throw error;
 
-    // Return unique dates with booking counts
     const dateMap = {};
     (data || []).forEach(row => {
       dateMap[row.date] = (dateMap[row.date] || 0) + 1;
