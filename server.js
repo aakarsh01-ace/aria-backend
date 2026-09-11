@@ -4,8 +4,9 @@ const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
-const sgMail = require('@sendgrid/mail');
-sgMail.setApiKey(process.env.SENDGRID_API_KEY);
+const { Resend } = require('resend');
+
+const resend = new Resend(process.env.RESEND_API_KEY);
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -54,7 +55,7 @@ setInterval(() => {
   }
 }, 600000);
 
-for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY']) {
+for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY', 'RESEND_API_KEY']) {
   if (!process.env[key]) {
     throw new Error(`Missing required environment variable: ${key}`);
   }
@@ -146,13 +147,12 @@ function convertTo24h(time12h) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
-// ── NEW: Build Google Calendar "Add to Calendar" link ──
+// ── Build Google Calendar "Add to Calendar" link ──
 function buildGoogleCalendarLink(appointment, settings) {
   const date = appointment.date;
   const time24 = convertTo24h(appointment.time);
   const duration = Number(settings.slot_duration || 60);
   
-  // Parse as IST (+05:30) since Ratan Vastralaya is in Barabanki, UP
   const start = new Date(`${date}T${time24}:00+05:30`);
   const end = new Date(start.getTime() + duration * 60000);
   
@@ -358,30 +358,31 @@ PRIVACY RULES:
 }
 
 async function sendNotificationEmail({ to, subject, html, text }) {
-  const fromEmail = process.env.SENDGRID_FROM_EMAIL || 'receptionistaria@gmail.com';
+  const fromEmail = process.env.FROM_EMAIL || 'onboarding@resend.dev';
   console.log('=== EMAIL ATTEMPT ===');
   console.log('To:', to);
   console.log('Subject:', subject);
 
   try {
-    const msg = {
-      to,
+    const { data, error } = await resend.emails.send({
       from: `Aria AI Receptionist <${fromEmail}>`,
+      to,
       subject,
       html,
       text
-    };
+    });
 
-    const [response] = await sgMail.send(msg);
-    console.log('✅ EMAIL SENT to:', to, '| Status:', response.statusCode);
-    return { id: 'sendgrid-' + Date.now() };
+    if (error) {
+      console.error('❌ EMAIL FAILED to:', to);
+      console.error('Error:', error.message);
+      return null;
+    }
+
+    console.log('✅ EMAIL SENT to:', to, '| ID:', data?.id);
+    return { id: data?.id };
   } catch (err) {
     console.error('❌ EMAIL FAILED to:', to);
     console.error('Error:', err.message);
-    if (err.response) {
-      console.error('Status:', err.response.statusCode);
-      console.error('Body:', JSON.stringify(err.response.body, null, 2));
-    }
     return null;
   }
 }
