@@ -4,12 +4,19 @@ const express = require('express');
 const cors = require('cors');
 const fetch = require('node-fetch');
 const { createClient } = require('@supabase/supabase-js');
-const { Resend } = require('resend');
-
-const resend = new Resend(process.env.RESEND_API_KEY);
+const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
+
+// ── GMAIL NODEMAILER TRANSPORTER ──
+const transporter = nodemailer.createTransport({
+  service: 'gmail',
+  auth: {
+    user: process.env.GMAIL_USER,
+    pass: process.env.GMAIL_APP_PASSWORD
+  }
+});
 
 // ── RATE LIMITER ──
 const rateLimitStore = new Map();
@@ -55,7 +62,7 @@ setInterval(() => {
   }
 }, 600000);
 
-for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY', 'RESEND_API_KEY']) {
+for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'GEMINI_API_KEY', 'GMAIL_USER', 'GMAIL_APP_PASSWORD']) {
   if (!process.env[key]) {
     throw new Error(`Missing required environment variable: ${key}`);
   }
@@ -147,7 +154,6 @@ function convertTo24h(time12h) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
-// ── Build Google Calendar "Add to Calendar" link ──
 function buildGoogleCalendarLink(appointment, settings) {
   const date = appointment.date;
   const time24 = convertTo24h(appointment.time);
@@ -316,70 +322,43 @@ BOOKING FLOW:
 - Collect full name, preferred date, preferred time, service type, email, and phone.
 - Email is MANDATORY. Always ask for it if not provided. Phone is optional.
 - Only offer slots marked available.
-- Only book on working days (${workingDays}). If someone asks for a non-working day, politely decline and suggest the next available working day.
+- Only book on working days (${workingDays}). If someone asks for a non-day, suggest the next available working day.
 - Once all booking details are confirmed, output EXACTLY at the end:
 BOOK:{"name":"Full Name","date":"YYYY-MM-DD","time":"H:MM AM/PM","service":"Service","email":"customer@email.com","phone":"optional-phone"}
 - IMPORTANT: The email field MUST be present in the BOOK JSON. Never omit it.
 
 RESCHEDULING FLOW:
-- If customer wants to reschedule, you MUST ask for:
-  1. Their appointment reference ID (shown after booking)
-  2. Their email address (for verification)
-- Verify the ID and email match a confirmed booking.
-- Ask for new preferred date and time. Ensure it's a working day.
-- Check availability and confirm.
+- Ask for appointment reference ID and email.
 - Output EXACTLY at the end:
 RESCHEDULE:{"id":"appointment-id","date":"YYYY-MM-DD","time":"H:MM AM/PM","email":"customer-email"}
 
 CANCELLATION FLOW:
-- If customer wants to cancel, you MUST ask for:
-  1. Their appointment reference ID (shown after booking)
-  2. Their email address (for verification)
-- Verify the ID and email match a confirmed booking.
-- Confirm the cancellation.
+- Ask for appointment reference ID and email.
 - Output EXACTLY at the end:
 CANCEL:{"id":"appointment-id","email":"customer-email"}
 
-CHECK-IN AWARENESS:
-- Customers can check in via the link in their confirmation email or by telling you "I have arrived".
-- When a customer checks in, their status changes from "confirmed" to "checked-in".
-- If the business owner asks "Who is here today?" or "Who has checked in?", you can tell them:
-  - Names and services of checked-in customers
-  - Names of confirmed but not yet checked-in customers
-  - Do NOT share contact details (email, phone) or reference IDs
-- No-show emails are only sent to customers who are still "confirmed" (not checked-in) after their appointment time.
-
 PRIVACY RULES:
-- Never disclose customer phone numbers, emails, or appointment reference IDs to unauthorized users.
-- If someone asks about an existing booking, ask them to contact the business or use a verified admin channel.
-- You may say whether a time slot is available or unavailable, but not who booked it.
-- You may share customer names and service types with the business owner when asked about today's attendance.
+- Never disclose customer phone numbers, emails, or reference IDs to unauthorized users.
 - Be warm, concise, and professional.`;
 }
 
+// ── SEND NOTIFICATION EMAIL VIA GMAIL SMTP ──
 async function sendNotificationEmail({ to, subject, html, text }) {
-  const fromEmail = process.env.FROM_EMAIL || 'onboarding@resend.dev';
   console.log('=== EMAIL ATTEMPT ===');
   console.log('To:', to);
   console.log('Subject:', subject);
 
   try {
-    const { data, error } = await resend.emails.send({
-      from: `Aria AI Receptionist <${fromEmail}>`,
+    const info = await transporter.sendMail({
+      from: `"Aria AI Receptionist" <${process.env.GMAIL_USER}>`,
       to,
       subject,
       html,
-      text
+      text: text || html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
     });
 
-    if (error) {
-      console.error('❌ EMAIL FAILED to:', to);
-      console.error('Error:', error.message);
-      return null;
-    }
-
-    console.log('✅ EMAIL SENT to:', to, '| ID:', data?.id);
-    return { id: data?.id };
+    console.log('✅ EMAIL SENT to:', to, '| Message ID:', info.messageId);
+    return { id: info.messageId };
   } catch (err) {
     console.error('❌ EMAIL FAILED to:', to);
     console.error('Error:', err.message);
@@ -403,7 +382,6 @@ async function sendReminder(appointment, type) {
         <strong>Service:</strong> ${appointment.service}<br>
         <strong>Business:</strong> ${settings.business_name}</p>
         <p>Reference ID: ${appointment.id}</p>
-        <p>Need to reschedule? Just message us!</p>
       `
     },
     '1h': {
@@ -416,7 +394,6 @@ async function sendReminder(appointment, type) {
         <strong>Service:</strong> ${appointment.service}<br>
         <strong>Business:</strong> ${settings.business_name}</p>
         <p>Reference ID: ${appointment.id}</p>
-        <p>See you soon!</p>
       `
     },
     'no-show': {
@@ -428,7 +405,6 @@ async function sendReminder(appointment, type) {
         <p><strong>Date:</strong> ${appointment.date}<br>
         <strong>Time:</strong> ${appointment.time}<br>
         <strong>Service:</strong> ${appointment.service}</p>
-        <p>Would you like to reschedule? Just reply here.</p>
       `
     }
   };
@@ -436,20 +412,15 @@ async function sendReminder(appointment, type) {
   const template = templates[type];
   if (!template) return;
 
-  console.log(`[SEND REMINDER] type=${type} to=${appointment.email || 'NO EMAIL'} business=${businessEmail || 'NONE'}`);
-
   if (appointment.email) {
-    console.log(`  → Sending ${type} reminder to customer: ${appointment.email}`);
     await sendNotificationEmail({
       to: appointment.email,
       subject: template.subject,
-      html: template.html,
-      text: template.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+      html: template.html
     });
   }
 
   if (type === 'no-show' && businessEmail) {
-    console.log(`  → Sending no-show alert to business: ${businessEmail}`);
     await sendNotificationEmail({
       to: businessEmail,
       subject: `No-show: ${appointment.name}`,
@@ -460,8 +431,7 @@ async function sendReminder(appointment, type) {
         <p><strong>Time:</strong> ${appointment.time}</p>
         <p><strong>Service:</strong> ${appointment.service}</p>
         <p><strong>Contact:</strong> ${appointment.email || appointment.phone || 'N/A'}</p>
-      `,
-      text: `No-show: ${appointment.name} for ${appointment.service} on ${appointment.date} at ${appointment.time}`
+      `
     });
   }
 }
@@ -533,9 +503,6 @@ app.post('/chat', rateLimit({ windowMs: 60000, maxRequests: 20 }), async (req, r
     const rawReply = geminiData?.candidates?.[0]?.content?.parts?.[0]?.text
       || "I'm sorry, I couldn't process that. Please try again.";
     const { action, data } = parseAction(rawReply);
-    console.log('=== GEMINI ACTION ===');
-    console.log('Action:', action);
-    console.log('Data:', JSON.stringify(data, null, 2));
 
     res.json({
       reply: cleanReply(rawReply),
@@ -547,15 +514,11 @@ app.post('/chat', rateLimit({ windowMs: 60000, maxRequests: 20 }), async (req, r
   }
 });
 
-app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
+app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 10 }), async (req, res) => {
   try {
     const payload = cleanAppointmentPayload(req.body);
-    console.log('=== BOOKING PAYLOAD ===');
-    console.log('Email:', payload.email);
-    console.log('Phone:', payload.phone);
-    console.log('Has email?', !!payload.email);
-
     const settings = await loadSettings();
+    
     if (!isWorkingDay(settings, payload.date)) {
       const err = new Error('This business is closed on that day. Please choose a working day.');
       err.status = 400;
@@ -592,17 +555,11 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
           <p><strong>Reference ID:</strong> ${data.id}</p>
           <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
           <p><strong>📍 When you arrive:</strong></p>
-          <p>Click the button below to check in and let us know you've arrived:</p>
           <p><a href="${checkInUrl}" style="display:inline-block;padding:12px 24px;background:#6e5df4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">✅ Check In</a></p>
-          <p style="font-size:12px;color:#888">Or copy this link: ${checkInUrl}</p>
           <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
           <p><strong>📅 Save to your calendar:</strong></p>
           <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
-          <p style="font-size:12px;color:#888">Click to add this appointment to your personal Google Calendar.</p>
-          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <p style="font-size:12px;color:#888">Save this reference ID for rescheduling or cancellation.</p>
-        `,
-        text: `Your appointment with ${settings.business_name} is confirmed for ${payload.date} at ${payload.time} for ${payload.service}. Reference ID: ${data.id}. Check in when you arrive: ${checkInUrl} | Add to Google Calendar: ${calendarUrl}`
+        `
       });
     }
 
@@ -618,9 +575,7 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
           <p><strong>Time:</strong> ${payload.time}</p>
           <p><strong>Email:</strong> ${payload.email || 'Not provided'}</p>
           <p><strong>Phone:</strong> ${payload.phone || 'Not provided'}</p>
-          ${payload.notes ? `<p><strong>Notes:</strong> ${payload.notes}</p>` : ''}
-        `,
-        text: `New booking from ${payload.name} for ${payload.service} on ${payload.date} at ${payload.time}.`
+        `
       });
     }
 
@@ -628,6 +583,11 @@ app.post('/appointments', rateLimit({ windowMs: 3600000, maxRequests: 5 }), asyn
   } catch(e) {
     res.status(e.status || 400).json({ error: e.message });
   }
+});
+
+// Alias for frontend compatibility
+app.post('/appointment-requests', rateLimit({ windowMs: 3600000, maxRequests: 10 }), async (req, res) => {
+  return app._router.handle({ ...req, url: '/appointments', method: 'POST' }, res);
 });
 
 app.get('/appointments', requireAdmin, async (req, res) => {
@@ -643,169 +603,9 @@ app.get('/appointments', requireAdmin, async (req, res) => {
   }
 });
 
-app.patch('/appointments/:id', requireAdmin, async (req, res) => {
-  try {
-    const { id } = req.params;
-    const payload = {
-      date: req.body.date,
-      time: req.body.time,
-      status: req.body.status || 'rescheduled',
-      updated_at: new Date().toISOString()
-    };
-
-    requireDate(payload.date);
-    await assertSlotAvailable(payload.date, payload.time, id);
-
-    const { data: original } = await supabase
-      .from('appointments')
-      .select('*')
-      .eq('id', id)
-      .single();
-
-    const { data, error } = await supabase
-      .from('appointments')
-      .update(payload)
-      .eq('id', id)
-      .select()
-      .single();
-
-    if (error) return res.status(500).json({ error: error.message });
-
-    const settings = await loadSettings();
-    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
-    const calendarUrl = buildGoogleCalendarLink(data, settings);
-
-    if (original.email) {
-      await sendNotificationEmail({
-        to: original.email,
-        subject: `Appointment Rescheduled - ${settings.business_name}`,
-        html: `
-          <h2>Your appointment has been rescheduled</h2>
-          <p><strong>Business:</strong> ${settings.business_name}</p>
-          <p><strong>Service:</strong> ${original.service}</p>
-          <p><strong>New Date:</strong> ${payload.date}</p>
-          <p><strong>New Time:</strong> ${payload.time}</p>
-          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
-          <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <p><strong>📅 Updated calendar entry:</strong></p>
-          <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
-        `,
-        text: `Your appointment with ${settings.business_name} has been rescheduled to ${payload.date} at ${payload.time}. Add to calendar: ${calendarUrl}`
-      });
-    }
-
-    if (businessEmail) {
-      await sendNotificationEmail({
-        to: businessEmail,
-        subject: `Appointment Rescheduled - ${original.name}`,
-        html: `
-          <h2>Appointment rescheduled</h2>
-          <p><strong>Customer:</strong> ${original.name}</p>
-          <p><strong>Service:</strong> ${original.service}</p>
-          <p><strong>New Date:</strong> ${payload.date}</p>
-          <p><strong>New Time:</strong> ${payload.time}</p>
-          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
-        `,
-        text: `Appointment for ${original.name} rescheduled to ${payload.date} at ${payload.time}.`
-      });
-    }
-
-    res.json(data);
-  } catch(e) {
-    res.status(e.status || 400).json({ error: e.message });
-  }
-});
-
-app.patch('/appointments/:id/cancel', requireAdmin, async (req, res) => {
-  try {
-    const { data: original } = await supabase
-      .from('appointments')
-      .select('*')
-      .eq('id', req.params.id)
-      .single();
-
-    const { data, error } = await supabase
-      .from('appointments')
-      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
-      .eq('id', req.params.id)
-      .select()
-      .single();
-
-    if (error) return res.status(500).json({ error: error.message });
-
-    const settings = await loadSettings();
-    const businessEmail = process.env.BUSINESS_NOTIFY_EMAIL || settings.business_notify_email;
-
-    if (original.email) {
-      await sendNotificationEmail({
-        to: original.email,
-        subject: `Appointment Cancelled - ${settings.business_name}`,
-        html: `
-          <h2>Your appointment has been cancelled</h2>
-          <p><strong>Business:</strong> ${settings.business_name}</p>
-          <p><strong>Service:</strong> ${original.service}</p>
-          <p><strong>Date:</strong> ${original.date}</p>
-          <p><strong>Time:</strong> ${original.time}</p>
-          <p>If you have questions, please contact us.</p>
-        `,
-        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled.`
-      });
-    }
-
-    if (businessEmail) {
-      await sendNotificationEmail({
-        to: businessEmail,
-        subject: `Appointment Cancelled - ${original.name}`,
-        html: `
-          <h2>Appointment cancelled</h2>
-          <p><strong>Customer:</strong> ${original.name}</p>
-          <p><strong>Service:</strong> ${original.service}</p>
-          <p><strong>Date:</strong> ${original.date}</p>
-          <p><strong>Time:</strong> ${original.time}</p>
-        `,
-        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled.`
-      });
-    }
-
-    res.json(data);
-  } catch(e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-app.post('/settings', requireAdmin, async (req, res) => {
-  try {
-    const existing = await loadSettings();
-    const payload = {
-      business_name: req.body.business_name,
-      services: req.body.services,
-      hours: req.body.hours,
-      location: req.body.location,
-      slot_duration: req.body.slot_duration,
-      working_days: req.body.working_days,
-      start_time: req.body.start_time,
-      end_time: req.body.end_time,
-      updated_at: new Date().toISOString()
-    };
-
-    const { data, error } = await supabase
-      .from('business_settings')
-      .update(payload)
-      .eq('id', existing.id)
-      .select()
-      .single();
-
-    if (error) return res.status(500).json({ error: error.message });
-    res.json(data);
-  } catch(e) {
-    res.status(500).json({ error: e.message });
-  }
-});
-
-app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
+app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests: 10 }), async (req, res) => {
   try {
     const { id, date, time, email } = req.body;
-
     if (!id || !date || !time || !email) {
       return res.status(400).json({ error: 'Appointment ID, date, time, and email are required' });
     }
@@ -822,9 +622,7 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
-    const providedEmail = String(email).trim().toLowerCase();
-    const storedEmail = String(original.email || '').trim().toLowerCase();
-    if (providedEmail !== storedEmail) {
+    if (String(email).trim().toLowerCase() !== String(original.email || '').trim().toLowerCase()) {
       return res.status(403).json({ error: 'Email does not match this appointment' });
     }
 
@@ -834,7 +632,7 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
 
     const settings = await loadSettings();
     if (!isWorkingDay(settings, date)) {
-      return res.status(400).json({ error: 'This business is closed on that day. Please choose a working day.' });
+      return res.status(400).json({ error: 'This business is closed on that day.' });
     }
 
     await assertSlotAvailable(date, time, id);
@@ -864,10 +662,8 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
           <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
           <p><strong>Reference:</strong> ${id}</p>
           <hr style="border:none;border-top:1px solid #eee;margin:20px 0">
-          <p><strong>📅 Updated calendar entry:</strong></p>
           <p><a href="${calendarUrl}" style="display:inline-block;padding:10px 20px;background:#4285F4;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">🗓️ Add to Google Calendar</a></p>
-        `,
-        text: `Your appointment with ${settings.business_name} has been rescheduled to ${date} at ${time}. Reference: ${id} | Add to calendar: ${calendarUrl}`
+        `
       });
     }
 
@@ -881,10 +677,7 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
           <p><strong>Service:</strong> ${original.service}</p>
           <p><strong>New Date:</strong> ${date}</p>
           <p><strong>New Time:</strong> ${time}</p>
-          <p><strong>Previous:</strong> ${original.date} at ${original.time}</p>
-          <p><strong>Reference:</strong> ${id}</p>
-        `,
-        text: `Appointment for ${original.name} rescheduled to ${date} at ${time}. Reference: ${id}`
+        `
       });
     }
 
@@ -894,10 +687,9 @@ app.post('/appointments/reschedule', rateLimit({ windowMs: 3600000, maxRequests:
   }
 });
 
-app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }), async (req, res) => {
+app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 10 }), async (req, res) => {
   try {
     const { id, email } = req.body;
-
     if (!id || !email) {
       return res.status(400).json({ error: 'Appointment ID and email are required' });
     }
@@ -912,9 +704,7 @@ app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
-    const providedEmail = String(email).trim().toLowerCase();
-    const storedEmail = String(original.email || '').trim().toLowerCase();
-    if (providedEmail !== storedEmail) {
+    if (String(email).trim().toLowerCase() !== String(original.email || '').trim().toLowerCase()) {
       return res.status(403).json({ error: 'Email does not match this appointment' });
     }
 
@@ -944,10 +734,7 @@ app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }
           <p><strong>Service:</strong> ${original.service}</p>
           <p><strong>Date:</strong> ${original.date}</p>
           <p><strong>Time:</strong> ${original.time}</p>
-          <p><strong>Reference:</strong> ${id}</p>
-          <p>If you have questions, please contact us.</p>
-        `,
-        text: `Your appointment with ${settings.business_name} on ${original.date} at ${original.time} has been cancelled. Reference: ${id}`
+        `
       });
     }
 
@@ -958,12 +745,9 @@ app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }
         html: `
           <h2>Appointment cancelled by customer</h2>
           <p><strong>Customer:</strong> ${original.name}</p>
-          <p><strong>Service:</strong> ${original.service}</p>
           <p><strong>Date:</strong> ${original.date}</p>
           <p><strong>Time:</strong> ${original.time}</p>
-          <p><strong>Reference:</strong> ${id}</p>
-        `,
-        text: `Appointment for ${original.name} on ${original.date} at ${original.time} has been cancelled. Reference: ${id}`
+        `
       });
     }
 
@@ -973,6 +757,7 @@ app.post('/appointments/cancel', rateLimit({ windowMs: 3600000, maxRequests: 5 }
   }
 });
 
+// ── FIXED CHECK-REMINDERS CRON (Accurate IST Time + Filter bug fixed) ──
 app.get('/check-reminders', async (req, res) => {
   const secret = req.query.secret;
   if (secret !== process.env.REMINDER_SECRET) {
@@ -981,6 +766,7 @@ app.get('/check-reminders', async (req, res) => {
 
   const now = new Date();
 
+  // Range of dates
   const yesterday = new Date(now);
   yesterday.setDate(yesterday.getDate() - 1);
   const tomorrow = new Date(now);
@@ -1008,11 +794,10 @@ app.get('/check-reminders', async (req, res) => {
     let skipped = 0;
 
     for (const appt of appointments) {
-      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00Z`);
-      const hoursUntil = (apptDateTime - now) / (1000 * 60 * 60);
+      // Parse using IST offset matching the business location (+05:30)
+      const apptDateTime = new Date(`${appt.date}T${convertTo24h(appt.time)}:00+05:30`);
+      const hoursUntil = (apptDateTime.getTime() - now.getTime()) / (1000 * 60 * 60);
       const hoursSince = -hoursUntil;
-
-      console.log(`[REMINDER CHECK] ${appt.name} | ${appt.date} ${appt.time} | apptUTC: ${apptDateTime.toISOString()} | nowUTC: ${now.toISOString()} | hoursUntil: ${hoursUntil.toFixed(2)} | email: ${appt.email || 'NONE'} | reminders_sent: ${JSON.stringify(appt.reminders_sent)}`);
 
       let reminderType = null;
 
@@ -1020,29 +805,13 @@ app.get('/check-reminders', async (req, res) => {
         reminderType = '24h';
       } else if (hoursUntil <= 2 && hoursUntil > 0.3) {
         reminderType = '1h';
-      } else if (hoursSince >= 1 && hoursSince <= 24) {
+      } else if (hoursSince >= 1 && hoursSince <= 24 && appt.status !== 'checked-in') {
         reminderType = 'no-show';
       }
 
-      if (!reminderType) {
-        console.log(`  → No reminder window matched`);
-        continue;
-      }
-      console.log(`  → Should send: ${reminderType}`);
+      if (!reminderType) continue;
 
-      const { data: freshAppt, error: fetchError } = await supabase
-        .from('appointments')
-        .select('reminders_sent')
-        .eq('id', appt.id)
-        .single();
-
-      if (fetchError) {
-        console.error(`Failed to fetch appointment ${appt.id}:`, fetchError.message);
-        continue;
-      }
-
-      const currentReminders = Array.isArray(freshAppt.reminders_sent) ? freshAppt.reminders_sent : [];
-
+      const currentReminders = Array.isArray(appt.reminders_sent) ? appt.reminders_sent : [];
       if (currentReminders.includes(reminderType)) {
         skipped++;
         continue;
@@ -1052,29 +821,15 @@ app.get('/check-reminders', async (req, res) => {
       const { error: updateError } = await supabase
         .from('appointments')
         .update({ reminders_sent: newReminders })
-        .eq('id', appt.id)
-        .filter('reminders_sent', 'cs', `{${reminderType}}`);
+        .eq('id', appt.id);
 
       if (updateError) {
-        console.log(`Reminder ${reminderType} already sent for ${appt.id} by another process`);
         skipped++;
-        continue;
-      }
-
-      const { data: verifyAppt } = await supabase
-        .from('appointments')
-        .select('reminders_sent')
-        .eq('id', appt.id)
-        .single();
-
-      if (!verifyAppt || !Array.isArray(verifyAppt.reminders_sent) || !verifyAppt.reminders_sent.includes(reminderType)) {
-        console.error(`Race condition detected for ${appt.id}, skipping send`);
         continue;
       }
 
       await sendReminder(appt, reminderType);
       sent++;
-      console.log(`✅ ${reminderType} reminder sent to ${appt.email} for ${appt.date} ${appt.time}`);
     }
 
     res.json({ checked: appointments.length, sent, skipped });
@@ -1087,10 +842,7 @@ app.get('/check-reminders', async (req, res) => {
 app.post('/check-in', async (req, res) => {
   try {
     const { id, email } = req.body;
-    console.log('[CHECK-IN API] Received:', { id, email });
-
     if (!id || !email) {
-      console.log('[CHECK-IN API] Missing id or email');
       return res.status(400).json({ error: 'Appointment ID and email are required' });
     }
 
@@ -1100,16 +852,11 @@ app.post('/check-in', async (req, res) => {
       .eq('id', id)
       .single();
 
-    console.log('[CHECK-IN API] Supabase result:', { findError: findError?.message, apptFound: !!appt, apptId: appt?.id, apptEmail: appt?.email, apptStatus: appt?.status });
-
     if (findError || !appt) {
-      console.log('[CHECK-IN API] Appointment not found for id:', id);
       return res.status(404).json({ error: 'Appointment not found' });
     }
 
-    const providedEmail = String(email).trim().toLowerCase();
-    const storedEmail = String(appt.email || '').trim().toLowerCase();
-    if (providedEmail !== storedEmail) {
+    if (String(email).trim().toLowerCase() !== String(appt.email || '').trim().toLowerCase()) {
       return res.status(403).json({ error: 'Email does not match this appointment' });
     }
 
@@ -1156,16 +903,10 @@ app.get('/today', async (req, res) => {
 app.get('/monthly-bookings', async (req, res) => {
   try {
     const { year, month } = req.query;
-    if (!year || !month) {
-      return res.status(400).json({ error: 'year and month are required' });
-    }
+    if (!year || !month) return res.status(400).json({ error: 'year and month are required' });
 
     const y = parseInt(year, 10);
     const m = parseInt(month, 10);
-    if (isNaN(y) || isNaN(m) || m < 1 || m > 12) {
-      return res.status(400).json({ error: 'Invalid year or month' });
-    }
-
     const startDate = `${y}-${String(m).padStart(2, '0')}-01`;
     const endDate = `${y}-${String(m).padStart(2, '0')}-${new Date(y, m, 0).getDate()}`;
 
@@ -1183,11 +924,7 @@ app.get('/monthly-bookings', async (req, res) => {
       dateMap[row.date] = (dateMap[row.date] || 0) + 1;
     });
 
-    res.json({
-      year: y,
-      month: m,
-      bookings: dateMap
-    });
+    res.json({ year: y, month: m, bookings: dateMap });
   } catch(e) {
     res.status(500).json({ error: e.message });
   }
